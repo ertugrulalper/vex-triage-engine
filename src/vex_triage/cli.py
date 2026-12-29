@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 from collections import Counter
 from pathlib import Path
@@ -12,12 +13,33 @@ from pydantic import ValidationError
 from rich.console import Console
 from rich.markup import escape
 from rich.panel import Panel
+from rich.progress import (
+    BarColumn,
+    MofNCompleteColumn,
+    Progress,
+    SpinnerColumn,
+    TextColumn,
+    TimeElapsedColumn,
+)
 from rich.table import Table
 
 from vex_triage import __version__
 from vex_triage.config import ProviderName, load_settings
-from vex_triage.models import NormalizedFinding, Severity
+from vex_triage.engine import (
+    DEFAULT_CACHE_DIR,
+    TriageCache,
+    TriageEngine,
+    TriageProgress,
+)
+from vex_triage.exporters import (
+    BaseExporter,
+    TriageReportBundle,
+    get_exporter,
+    list_export_formats,
+)
+from vex_triage.models import NormalizedFinding, Severity, VexState
 from vex_triage.parsers import ParserError, create_default_registry
+from vex_triage.providers import ProviderAuthError, ProviderConfigError
 
 _PREVIEW_LIMIT: Final[int] = 20
 
@@ -339,18 +361,72 @@ def inspect_command(
         )
 
 
+_VEX_STATE_STYLE: Final[dict[VexState, str]] = {
+    VexState.EXPLOITABLE: "bold red",
+    VexState.IN_TRIAGE: "bold yellow",
+    VexState.NOT_AFFECTED: "green",
+    VexState.FALSE_POSITIVE: "cyan",
+    VexState.RESOLVED: "bold green",
+    VexState.RESOLVED_WITH_PEDIGREE: "bold green",
+}
+
+_DEFAULT_OUTPUT_DIR: Final[Path] = Path("./vex-output")
+_DEFAULT_FORMATS: Final[list[str]] = ["cyclonedx,markdown"]
+
+
+def _parse_export_formats(raw_formats: list[str] | None) -> list[BaseExporter]:
+    """Parse comma-separated or repeatable --format flags into deduplicated exporters."""
+    entries = raw_formats if raw_formats else _DEFAULT_FORMATS
+    exporters: list[BaseExporter] = []
+    seen: set[str] = set()
+    for entry in entries:
+        for token in entry.split(","):
+            cleaned = token.strip().lower()
+            if not cleaned or cleaned in seen:
+                continue
+            exporters.append(get_exporter(cleaned))
+            seen.add(cleaned)
+    if not exporters:
+        supported = ", ".join(list_export_formats())
+        msg = f"At least one output format must be specified ({supported})."
+        raise ValueError(msg)
+    return exporters
+
+
+def _parse_fail_on_states(raw_fail_on: str | None) -> set[VexState]:
+    """Parse optional comma-separated --fail-on VEX states."""
+    if raw_fail_on is None or not raw_fail_on.strip():
+        return set()
+    valid_map = {state.value: state for state in VexState}
+    selected: set[VexState] = set()
+    for token in raw_fail_on.split(","):
+        cleaned = token.strip().lower()
+        if not cleaned:
+            continue
+        state = valid_map.get(cleaned)
+        if state is None:
+            valid_list = ", ".join(valid_map.keys())
+            msg = f"Invalid VEX state '{token.strip()}' in --fail-on. Valid states: {valid_list}."
+            raise ValueError(msg)
+        selected.add(state)
+    return selected
+
+
 @app.command("triage")
 def triage_command(
     report_file: Annotated[
         Path,
         typer.Argument(
-            help="Path to the vulnerability scanner JSON/SARIF report file.",
+            help="Path to the vulnerability scanner JSON, JSONL, or SARIF report file.",
         ),
     ],
-    output: Annotated[
-        Path | None,
-        typer.Option("--output", "-o", help="Destination path for CycloneDX v1.6 VEX output."),
-    ] = None,
+    scanner: Annotated[
+        str,
+        typer.Option(
+            "--scanner",
+            help="Scanner parser key (e.g., sarif, trivy, zap, grype, nuclei, invicti) or 'auto'.",
+        ),
+    ] = "auto",
     provider: Annotated[
         ProviderName | None,
         typer.Option("--provider", help="Override LLM_PROVIDER."),
@@ -363,22 +439,250 @@ def triage_command(
         str | None,
         typer.Option("--base-url", help="Override LLM_BASE_URL."),
     ] = None,
-    max_concurrency: Annotated[
+    concurrency: Annotated[
         int | None,
-        typer.Option("--max-concurrency", help="Override LLM_MAX_CONCURRENCY (1..50)."),
+        typer.Option(
+            "--concurrency",
+            "--max-concurrency",
+            help="Override LLM_MAX_CONCURRENCY (1..50).",
+        ),
     ] = None,
     verify_tls: Annotated[
         bool | None,
         typer.Option("--verify-tls/--no-verify-tls", help="Override LLM_VERIFY_TLS."),
     ] = None,
+    severity: Annotated[
+        Severity | None,
+        typer.Option(
+            "--severity",
+            help="Minimum severity threshold to triage (critical, high, medium, low, info).",
+            case_sensitive=False,
+        ),
+    ] = None,
+    formats: Annotated[
+        list[str] | None,
+        typer.Option(
+            "--format",
+            "-f",
+            help=(
+                "Output formats (comma-separated or repeatable): "
+                "cyclonedx, openvex, markdown, json."
+            ),
+        ),
+    ] = None,
+    output_dir: Annotated[
+        Path,
+        typer.Option(
+            "--output-dir",
+            "-o",
+            help="Directory where VEX and summary reports will be written.",
+        ),
+    ] = _DEFAULT_OUTPUT_DIR,
+    dry_run: Annotated[
+        bool,
+        typer.Option(
+            "--dry-run",
+            help="Parse, filter, redact, and estimate token/cache stats without calling any LLM.",
+        ),
+    ] = False,
+    no_cache: Annotated[
+        bool,
+        typer.Option(
+            "--no-cache",
+            help="Disable reading and writing the local deterministic triage cache.",
+        ),
+    ] = False,
+    cache_dir: Annotated[
+        Path,
+        typer.Option(
+            "--cache-dir",
+            help="Directory for the local deterministic triage cache.",
+        ),
+    ] = DEFAULT_CACHE_DIR,
+    fail_on: Annotated[
+        str | None,
+        typer.Option(
+            "--fail-on",
+            help=(
+                "Comma-separated VEX states (e.g. 'exploitable') that cause exit code 2 "
+                "for CI/CD policy gating."
+            ),
+        ),
+    ] = None,
 ) -> None:
-    """Run LLM-assisted VEX triage on a scanner report (wired in Phases 2 & 3)."""
-    _ = (output, provider, model, base_url, max_concurrency, verify_tls)
+    """Run resilient async VEX triage on a scanner report and export multi-format reports."""
+    try:
+        selected_exporters = _parse_export_formats(formats)
+        fail_on_states = _parse_fail_on_states(fail_on)
+    except ValueError as exc:
+        err_console.print(f"[bold red]Argument error:[/bold red] {escape(str(exc))}")
+        raise typer.Exit(code=1) from None
+
+    try:
+        settings = load_settings(
+            provider=provider,
+            base_url=base_url,
+            model=model,
+            max_concurrency=concurrency,
+            verify_tls=verify_tls,
+        )
+    except ValidationError as exc:
+        err_console.print("[bold red]Configuration validation failed:[/bold red]")
+        for error in exc.errors():
+            loc = ".".join(str(part) for part in error.get("loc", ()))
+            err_console.print(f"  - [bold]{loc}[/bold]: {error.get('msg', 'Invalid value')}")
+        raise typer.Exit(code=1) from None
+
+    registry = create_default_registry()
+    try:
+        parser_key, all_findings = registry.parse_file(report_file, scanner=scanner)
+    except ParserError as exc:
+        err_console.print(f"[bold red]Parse error:[/bold red] {escape(str(exc))}")
+        raise typer.Exit(code=1) from None
+
+    if severity is not None:
+        min_rank = _SEVERITY_RANK[severity]
+        filtered_findings = [f for f in all_findings if _SEVERITY_RANK[f.severity] >= min_rank]
+    else:
+        filtered_findings = all_findings
+
+    try:
+        cache: TriageCache | None = None if no_cache else TriageCache(cache_dir)
+    except ValueError as exc:
+        err_console.print(f"[bold red]Cache error:[/bold red] {escape(str(exc))}")
+        raise typer.Exit(code=1) from None
+
+    engine = TriageEngine(settings, cache=cache)
+    parser_obj = registry.get_parser(parser_key)
+
+    if dry_run:
+        summary = engine.dry_run(filtered_findings)
+        table = Table(title="VEX Triage Dry-Run Summary (Zero Network Calls)", show_header=True)
+        table.add_column("Metric", style="bold cyan", no_wrap=True)
+        table.add_column("Value", style="white")
+
+        table.add_row("Report File", escape(str(report_file)))
+        table.add_row("Detected Scanner", f"{escape(parser_obj.display_name)} ({parser_key})")
+        table.add_row(
+            "Severity Filter",
+            f">= {severity.value.upper()}" if severity is not None else "All severities",
+        )
+        table.add_row("Parsed Findings (Total)", str(len(all_findings)))
+        table.add_row("Findings After Filter", str(summary.total_findings))
+        table.add_row("Unique Findings (Deduplicated)", str(summary.unique_findings))
+        table.add_row("Duplicates Skipped", str(summary.duplicate_findings))
+        table.add_row("Cache Hits", str(summary.cache_hits))
+        table.add_row("LLM Calls Needed", str(summary.llm_calls_needed))
+        table.add_row("Secrets Redacted", str(summary.secrets_redacted))
+        table.add_row("Truncated Payloads", str(summary.truncated_findings))
+        table.add_row("Estimated Input Tokens", f"~{summary.estimated_input_tokens:,}")
+        table.add_row("Configured Model", escape(summary.model_name))
+        table.add_row("Prompt Version", escape(summary.prompt_version))
+        table.add_row(
+            "Cache",
+            "Disabled (--no-cache)" if cache is None else escape(str(cache.cache_dir)),
+        )
+        table.add_row(
+            "Target Formats",
+            ", ".join(exp.format_name for exp in selected_exporters),
+        )
+        table.add_row("Output Directory", escape(str(output_dir)))
+        console.print(table)
+        return
+
+    runtime_errors = settings.runtime_validation_errors()
+    if runtime_errors:
+        err_console.print("[bold red]Triage runtime readiness errors:[/bold red]")
+        for item in runtime_errors:
+            err_console.print(f"  - {escape(item)}")
+        raise typer.Exit(code=1)
+
+    progress_columns = (
+        SpinnerColumn(),
+        TextColumn("[bold cyan]{task.description}[/bold cyan]"),
+        BarColumn(),
+        MofNCompleteColumn(),
+        TimeElapsedColumn(),
+    )
+
+    try:
+        with Progress(*progress_columns, console=console, transient=False) as progress:
+            task_id = progress.add_task(
+                f"Triaging {parser_obj.display_name} findings",
+                total=len({f.fingerprint for f in filtered_findings}),
+            )
+
+            def _on_progress(event: TriageProgress) -> None:
+                status_tag = "cached" if event.from_cache else ("error" if event.failed else "llm")
+                progress.update(
+                    task_id,
+                    completed=event.completed,
+                    total=event.total,
+                    description=(f"Triaging [{status_tag}] {escape(event.finding.id)}"),
+                )
+
+            run_result = asyncio.run(engine.triage(filtered_findings, on_progress=_on_progress))
+    except (ProviderAuthError, ProviderConfigError) as exc:
+        err_console.print(f"[bold red]LLM provider error:[/bold red] {escape(str(exc))}")
+        raise typer.Exit(code=1) from None
+
+    bundle = TriageReportBundle(
+        target_name=report_file.stem,
+        scanner=parser_key,
+        findings=run_result.findings,
+        results=run_result.results,
+        redacted_count=run_result.redacted_count,
+    )
+
+    written_files: list[tuple[str, Path]] = []
+    try:
+        for exporter in selected_exporters:
+            target_path = output_dir / exporter.default_filename(report_file.stem)
+            written_path = exporter.write(bundle, target_path)
+            written_files.append((exporter.format_name, written_path))
+    except (OSError, ValueError) as exc:
+        err_console.print(f"[bold red]Export error:[/bold red] {escape(str(exc))}")
+        raise typer.Exit(code=1) from None
+
+    state_counts = bundle.state_counts()
+    summary_table = Table(title="VEX Triage Summary", show_header=True)
+    summary_table.add_column("VEX State / Metric", style="bold white", no_wrap=True)
+    summary_table.add_column("Count", justify="right", style="cyan")
+
+    for state in VexState:
+        style = _VEX_STATE_STYLE[state]
+        summary_table.add_row(f"[{style}]{state.value}[/{style}]", str(state_counts[state]))
+
+    summary_table.add_section()
+    summary_table.add_row("Total Unique Findings", str(len(run_result.results)))
+    summary_table.add_row("Duplicates Skipped", str(run_result.duplicate_findings))
+    summary_table.add_row("Cache Hits", str(run_result.cache_hits))
+    summary_table.add_row("LLM Requests", str(run_result.llm_calls))
+    summary_table.add_row("Isolated Failures (IN_TRIAGE)", str(run_result.failures))
+    summary_table.add_row("Secrets Redacted", str(run_result.redacted_count))
+    summary_table.add_row(
+        "Tokens (Input / Output)",
+        f"{run_result.total_input_tokens:,} / {run_result.total_output_tokens:,}",
+    )
+    console.print(summary_table)
+
+    files_lines = [
+        f"[bold cyan]{fmt}[/bold cyan]: {escape(str(path))}" for fmt, path in written_files
+    ]
     console.print(
         Panel(
-            f"Scanner parser and CycloneDX v1.6 VEX exporter pipeline for "
-            f"[bold]{report_file}[/bold] will be wired in Phases 2 and 3.",
-            title="VEX Triage Pipeline (Stub)",
-            border_style="yellow",
+            "\n".join(files_lines),
+            title="Generated Reports",
+            border_style="green",
         )
     )
+
+    if fail_on_states:
+        matching = [item for item in run_result.results if item.state in fail_on_states]
+        if matching:
+            matched_states = sorted({item.state.value for item in matching})
+            err_console.print(
+                f"[bold red]CI Gate Failed:[/bold red] {len(matching)} finding(s) matched "
+                f"--fail-on states ({', '.join(matched_states)})."
+            )
+            raise typer.Exit(code=2)

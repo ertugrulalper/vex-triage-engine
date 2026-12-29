@@ -175,9 +175,10 @@ def test_cli_version_and_stub_commands() -> None:
     assert res_parsers.exit_code == 0
     assert "Trivy" in res_parsers.stdout
 
-    res_triage = runner.invoke(app, ["triage", "sample_report.json"])
+    res_triage = runner.invoke(app, ["triage", "--help"])
     assert res_triage.exit_code == 0
-    assert "Phases 2 and 3" in res_triage.stdout
+    assert "--dry-run" in res_triage.stdout
+    assert "--fail-on" in res_triage.stdout
 
 
 def test_cli_check_config_redacts_secrets_and_validates_readiness(
