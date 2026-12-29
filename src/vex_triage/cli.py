@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 from collections import Counter
 from pathlib import Path
 from typing import Annotated, Final
@@ -37,6 +38,7 @@ from vex_triage.exporters import (
     get_exporter,
     list_export_formats,
 )
+from vex_triage.mcp import WorkspaceBoundaryError, run_stdio_server
 from vex_triage.models import NormalizedFinding, Severity, VexState
 from vex_triage.parsers import ParserError, create_default_registry
 from vex_triage.providers import ProviderAuthError, ProviderConfigError
@@ -77,13 +79,17 @@ app = typer.Typer(
     add_completion=False,
 )
 
-console = Console()
-err_console = Console(stderr=True)
+
+def _make_console(*, stderr: bool = False) -> Console:
+    """Create a CI-resilient Rich Console that respects NO_COLOR and non-TTY environments."""
+    no_color_env = os.environ.get("NO_COLOR")
+    no_color = no_color_env is not None and no_color_env != ""
+    return Console(stderr=stderr, no_color=no_color)
 
 
 def _version_callback(value: bool) -> None:
     if value:
-        console.print(f"vex-triage {__version__}")
+        _make_console().print(f"vex-triage {__version__}")
         raise typer.Exit(code=0)
 
 
@@ -107,7 +113,7 @@ def main_callback(
 @app.command("version")
 def version_command() -> None:
     """Display the installed vex-triage package version."""
-    console.print(f"vex-triage [bold cyan]{__version__}[/bold cyan]")
+    _make_console().print(f"vex-triage [bold cyan]{__version__}[/bold cyan]")
 
 
 @app.command("check-config")
@@ -141,6 +147,8 @@ def check_config_command(
     ] = None,
 ) -> None:
     """Validate configuration and display a redacted summary without leaking secrets."""
+    out = _make_console()
+    err = _make_console(stderr=True)
     try:
         settings = load_settings(
             provider=provider,
@@ -151,10 +159,10 @@ def check_config_command(
             verify_tls=verify_tls,
         )
     except ValidationError as exc:
-        err_console.print("[bold red]Configuration validation failed:[/bold red]")
+        err.print("[bold red]Configuration validation failed:[/bold red]")
         for error in exc.errors():
             loc = ".".join(str(part) for part in error.get("loc", ()))
-            err_console.print(f"  - [bold]{loc}[/bold]: {error.get('msg', 'Invalid value')}")
+            err.print(f"  - [bold]{loc}[/bold]: {error.get('msg', 'Invalid value')}")
         raise typer.Exit(code=1) from None
 
     summary = settings.masked_summary()
@@ -174,10 +182,10 @@ def check_config_command(
     for key, val in setting_labels:
         table.add_row(key, val)
 
-    console.print(table)
+    out.print(table)
 
     if not settings.llm_verify_tls:
-        err_console.print(
+        err.print(
             "[bold yellow]Warning:[/bold yellow] TLS certificate verification is DISABLED "
             "(LLM_VERIFY_TLS=false). Enable TLS verification for production workloads."
         )
@@ -187,19 +195,19 @@ def check_config_command(
         and settings.llm_api_key is None
         and not settings.is_local_endpoint()
     ):
-        err_console.print(
+        err.print(
             "[bold yellow]Notice:[/bold yellow] LLM_API_KEY is not set for non-local "
             "OpenAI-compatible endpoint."
         )
 
     runtime_errors = settings.runtime_validation_errors()
     if runtime_errors:
-        err_console.print("[bold red]Triage runtime readiness errors:[/bold red]")
+        err.print("[bold red]Triage runtime readiness errors:[/bold red]")
         for item in runtime_errors:
-            err_console.print(f"  - {item}")
+            err.print(f"  - {item}")
         raise typer.Exit(code=1)
 
-    console.print("[bold green]Configuration is valid and ready for triage.[/bold green]")
+    out.print("[bold green]Configuration is valid and ready for triage.[/bold green]")
 
 
 def _format_target_cell(finding: NormalizedFinding) -> str:
@@ -227,7 +235,7 @@ def parsers_command() -> None:
         formats = ", ".join(parser.supported_extensions)
         table.add_row(parser.name, parser.display_name, formats, parser.description)
 
-    console.print(table)
+    _make_console().print(table)
 
 
 @app.command("inspect")
@@ -262,11 +270,13 @@ def inspect_command(
     ] = False,
 ) -> None:
     """Parse and inspect a local scanner report without invoking any LLM."""
+    out = _make_console()
+    err = _make_console(stderr=True)
     registry = create_default_registry()
     try:
         parser_key, findings = registry.parse_file(report_file, scanner=scanner)
     except ParserError as exc:
-        err_console.print(f"[bold red]Parse error:[/bold red] {escape(str(exc))}")
+        err.print(f"[bold red]Parse error:[/bold red] {escape(str(exc))}")
         raise typer.Exit(code=1) from None
 
     total_count = len(findings)
@@ -317,7 +327,7 @@ def inspect_command(
         ),
         f"[bold]Severity Breakdown:[/bold] {'  '.join(breakdown_parts)}",
     ]
-    console.print(
+    out.print(
         Panel(
             "\n".join(summary_lines),
             title="Scan Report Inspection",
@@ -326,7 +336,7 @@ def inspect_command(
     )
 
     if not sorted_findings:
-        console.print("[yellow]No findings matched the specified criteria.[/yellow]")
+        out.print("[yellow]No findings matched the specified criteria.[/yellow]")
         return
 
     preview = sorted_findings[:_PREVIEW_LIMIT]
@@ -352,10 +362,10 @@ def inspect_command(
             escape(finding.scanner),
         )
 
-    console.print(table)
+    out.print(table)
     if len(sorted_findings) > _PREVIEW_LIMIT:
         remaining = len(sorted_findings) - _PREVIEW_LIMIT
-        console.print(
+        out.print(
             f"[dim]... {remaining} additional finding(s) omitted from preview. "
             "Use --json to inspect all normalized findings.[/dim]"
         )
@@ -511,11 +521,13 @@ def triage_command(
     ] = None,
 ) -> None:
     """Run resilient async VEX triage on a scanner report and export multi-format reports."""
+    out = _make_console()
+    err = _make_console(stderr=True)
     try:
         selected_exporters = _parse_export_formats(formats)
         fail_on_states = _parse_fail_on_states(fail_on)
     except ValueError as exc:
-        err_console.print(f"[bold red]Argument error:[/bold red] {escape(str(exc))}")
+        err.print(f"[bold red]Argument error:[/bold red] {escape(str(exc))}")
         raise typer.Exit(code=1) from None
 
     try:
@@ -527,17 +539,17 @@ def triage_command(
             verify_tls=verify_tls,
         )
     except ValidationError as exc:
-        err_console.print("[bold red]Configuration validation failed:[/bold red]")
+        err.print("[bold red]Configuration validation failed:[/bold red]")
         for error in exc.errors():
             loc = ".".join(str(part) for part in error.get("loc", ()))
-            err_console.print(f"  - [bold]{loc}[/bold]: {error.get('msg', 'Invalid value')}")
+            err.print(f"  - [bold]{loc}[/bold]: {error.get('msg', 'Invalid value')}")
         raise typer.Exit(code=1) from None
 
     registry = create_default_registry()
     try:
         parser_key, all_findings = registry.parse_file(report_file, scanner=scanner)
     except ParserError as exc:
-        err_console.print(f"[bold red]Parse error:[/bold red] {escape(str(exc))}")
+        err.print(f"[bold red]Parse error:[/bold red] {escape(str(exc))}")
         raise typer.Exit(code=1) from None
 
     if severity is not None:
@@ -549,7 +561,7 @@ def triage_command(
     try:
         cache: TriageCache | None = None if no_cache else TriageCache(cache_dir)
     except ValueError as exc:
-        err_console.print(f"[bold red]Cache error:[/bold red] {escape(str(exc))}")
+        err.print(f"[bold red]Cache error:[/bold red] {escape(str(exc))}")
         raise typer.Exit(code=1) from None
 
     engine = TriageEngine(settings, cache=cache)
@@ -587,14 +599,14 @@ def triage_command(
             ", ".join(exp.format_name for exp in selected_exporters),
         )
         table.add_row("Output Directory", escape(str(output_dir)))
-        console.print(table)
+        out.print(table)
         return
 
     runtime_errors = settings.runtime_validation_errors()
     if runtime_errors:
-        err_console.print("[bold red]Triage runtime readiness errors:[/bold red]")
+        err.print("[bold red]Triage runtime readiness errors:[/bold red]")
         for item in runtime_errors:
-            err_console.print(f"  - {escape(item)}")
+            err.print(f"  - {escape(item)}")
         raise typer.Exit(code=1)
 
     progress_columns = (
@@ -606,7 +618,12 @@ def triage_command(
     )
 
     try:
-        with Progress(*progress_columns, console=console, transient=False) as progress:
+        with Progress(
+            *progress_columns,
+            console=out,
+            transient=False,
+            disable=not out.is_terminal,
+        ) as progress:
             task_id = progress.add_task(
                 f"Triaging {parser_obj.display_name} findings",
                 total=len({f.fingerprint for f in filtered_findings}),
@@ -623,7 +640,7 @@ def triage_command(
 
             run_result = asyncio.run(engine.triage(filtered_findings, on_progress=_on_progress))
     except (ProviderAuthError, ProviderConfigError) as exc:
-        err_console.print(f"[bold red]LLM provider error:[/bold red] {escape(str(exc))}")
+        err.print(f"[bold red]LLM provider error:[/bold red] {escape(str(exc))}")
         raise typer.Exit(code=1) from None
 
     bundle = TriageReportBundle(
@@ -641,7 +658,7 @@ def triage_command(
             written_path = exporter.write(bundle, target_path)
             written_files.append((exporter.format_name, written_path))
     except (OSError, ValueError) as exc:
-        err_console.print(f"[bold red]Export error:[/bold red] {escape(str(exc))}")
+        err.print(f"[bold red]Export error:[/bold red] {escape(str(exc))}")
         raise typer.Exit(code=1) from None
 
     state_counts = bundle.state_counts()
@@ -664,12 +681,12 @@ def triage_command(
         "Tokens (Input / Output)",
         f"{run_result.total_input_tokens:,} / {run_result.total_output_tokens:,}",
     )
-    console.print(summary_table)
+    out.print(summary_table)
 
     files_lines = [
         f"[bold cyan]{fmt}[/bold cyan]: {escape(str(path))}" for fmt, path in written_files
     ]
-    console.print(
+    out.print(
         Panel(
             "\n".join(files_lines),
             title="Generated Reports",
@@ -681,8 +698,92 @@ def triage_command(
         matching = [item for item in run_result.results if item.state in fail_on_states]
         if matching:
             matched_states = sorted({item.state.value for item in matching})
-            err_console.print(
+            err.print(
                 f"[bold red]CI Gate Failed:[/bold red] {len(matching)} finding(s) matched "
                 f"--fail-on states ({', '.join(matched_states)})."
             )
             raise typer.Exit(code=2)
+
+
+@app.command("clear-cache")
+def clear_cache_command(
+    cache_dir: Annotated[
+        Path,
+        typer.Option(
+            "--cache-dir",
+            help="Directory containing local deterministic triage cache entries.",
+        ),
+    ] = DEFAULT_CACHE_DIR,
+    dry_run: Annotated[
+        bool,
+        typer.Option(
+            "--dry-run",
+            help="Report how many cached entries exist without removing them.",
+        ),
+    ] = False,
+) -> None:
+    """Inspect or safely clear the local deterministic triage cache directory."""
+    out = _make_console()
+    err = _make_console(stderr=True)
+    try:
+        cache = TriageCache(cache_dir)
+    except ValueError as exc:
+        err.print(f"[bold red]Cache error:[/bold red] {escape(str(exc))}")
+        raise typer.Exit(code=1) from None
+
+    if not cache.cache_dir.exists():
+        out.print(f"Cache directory does not exist: {escape(str(cache.cache_dir))}")
+        return
+
+    if dry_run:
+        entries = cache.list_entries()
+        out.print(
+            f"Found {len(entries)} cached triage entry(ies) in {escape(str(cache.cache_dir))} "
+            "(dry-run: no files removed)."
+        )
+        return
+
+    try:
+        removed = cache.clear()
+    except (OSError, ValueError) as exc:
+        err.print(f"[bold red]Failed to clear cache:[/bold red] {escape(str(exc))}")
+        raise typer.Exit(code=1) from None
+
+    out.print(f"Cleared {removed} cached triage entry(ies) from {escape(str(cache.cache_dir))}.")
+
+
+@app.command("mcp")
+def mcp_command(
+    workspace_root: Annotated[
+        Path | None,
+        typer.Option(
+            "--workspace-root",
+            help=(
+                "Canonical workspace root directory for sandboxed MCP file access "
+                "(defaults to VEX_TRIAGE_WORKSPACE_ROOT or current working directory)."
+            ),
+        ),
+    ] = None,
+    transport: Annotated[
+        str,
+        typer.Option(
+            "--transport",
+            help="MCP transport protocol (only 'stdio' is supported in v1.0).",
+        ),
+    ] = "stdio",
+) -> None:
+    """Start the sandboxed stdio Model Context Protocol (MCP) server."""
+    err = _make_console(stderr=True)
+    normalized_transport = transport.strip().lower()
+    if normalized_transport != "stdio":
+        err.print(
+            f"[bold red]Unsupported MCP transport:[/bold red] '{escape(transport)}'. "
+            "Only 'stdio' is supported in v1.0."
+        )
+        raise typer.Exit(code=1)
+
+    try:
+        run_stdio_server(workspace_root=workspace_root)
+    except WorkspaceBoundaryError as exc:
+        err.print(f"[bold red]Workspace error:[/bold red] {escape(str(exc))}")
+        raise typer.Exit(code=1) from None

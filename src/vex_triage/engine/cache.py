@@ -109,6 +109,52 @@ class TriageCache:
         """Return True if a valid, uncorrupted cached result exists for this key."""
         return self.get(fingerprint, model_name, prompt_version) is not None
 
+    def list_entries(self) -> list[Path]:
+        """Return all regular SHA-256 JSON cache entry files currently stored on disk."""
+        if (
+            not self.cache_dir.exists()
+            or self.cache_dir.is_symlink()
+            or not self.cache_dir.is_dir()
+        ):
+            return []
+
+        entries: list[Path] = []
+        for child in sorted(self.cache_dir.iterdir()):
+            if child.is_symlink() or not child.is_file():
+                continue
+            if child.suffix == ".json" and _SHA256_HEX_RE.fullmatch(child.stem):
+                entries.append(child)
+        return entries
+
+    def clear(self) -> int:
+        """Safely remove all cached JSON entries (without following symlinks) and return count."""
+        if not self.cache_dir.exists():
+            return 0
+        if self.cache_dir.is_symlink():
+            msg = f"Refusing to clear symlinked cache directory: '{self.cache_dir}'."
+            raise ValueError(msg)
+        if not self.cache_dir.is_dir():
+            msg = f"Cache path is not a directory: '{self.cache_dir}'."
+            raise ValueError(msg)
+
+        removed = 0
+        for entry in self.list_entries():
+            entry.unlink(missing_ok=True)
+            removed += 1
+
+        # Clean up any stale temporary write files left behind by interrupted writes.
+        for child in self.cache_dir.iterdir():
+            if not child.is_symlink() and child.is_file() and child.name.endswith(".tmp"):
+                child.unlink(missing_ok=True)
+
+        # Remove the directory itself only if it is now completely empty.
+        try:
+            next(self.cache_dir.iterdir())
+        except StopIteration:
+            self.cache_dir.rmdir()
+
+        return removed
+
     def put(
         self,
         fingerprint: str,
