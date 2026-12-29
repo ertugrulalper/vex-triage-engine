@@ -15,9 +15,9 @@
 flowchart LR
     Reports["Scanner Reports<br/>(SARIF, Trivy, ZAP, Grype, Nuclei, Invicti)"] --> Registry["ParserRegistry<br/>(Auto-Detect &amp; 50 MiB Bounded Read)"]
 
-    Registry --> Redactor["SecretRedactor &amp; Prompt Fence<br/>(&lt;untrusted_scanner_finding&gt;)"]
+    Registry --> Redactor["SecretRedactor &amp; Prompt Fence<br/>Delimiter Isolation"]
     Redactor --> Engine["Local Hash Cache &amp; Async TriageEngine<br/>(OpenAI-Compat / Anthropic / Gemini / Ollama)"]
-    Engine --> Exporters["Exporters (Atomic 0o600)<br/>(CycloneDX v1.6, OpenVEX v0.2.0, Markdown, JSON)"]
+    Engine --> Exporters["Exporters (0o600 Atomic)<br/>CycloneDX v1.6 · OpenVEX v0.2.0<br/>Markdown · JSON"]
 
     MCP["Stdio MCP Server<br/>(5 Tools + WorkspaceGuard)"] <--> Registry
     MCP <--> Engine
