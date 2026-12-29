@@ -5,19 +5,31 @@ build-backend = "hatchling.build"
 [project]
 name = "vex-triage-engine"
 dynamic = ["version"]
-description = "Production-grade, model-agnostic DevSecOps vulnerability triage engine producing CycloneDX v1.6 VEX documents."
+description = "Production-grade, model-agnostic DevSecOps vulnerability triage engine producing CycloneDX v1.6 and OpenVEX v0.2.0 documents."
 readme = "README.md"
 requires-python = ">=3.11"
-license = { text = "MIT" }
+license = "MIT"
+license-files = ["LICENSE"]
 authors = [
-    { name = "VEX Triage Engine Maintainers" },
+    { name = "Ertugrul Alper" },
 ]
-keywords = ["devsecops", "vex", "cyclonedx", "vulnerability-management", "security", "llm"]
+keywords = [
+    "vex",
+    "cyclonedx",
+    "openvex",
+    "devsecops",
+    "appsec",
+    "vulnerability-triage",
+    "sarif",
+    "mcp",
+    "security",
+]
 classifiers = [
-    "Development Status :: 4 - Beta",
+    "Development Status :: 5 - Production/Stable",
     "Environment :: Console",
     "Intended Audience :: Developers",
     "Intended Audience :: Information Technology",
+    "License :: OSI Approved :: MIT License",
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
@@ -34,6 +46,12 @@ dependencies = [
     "rich>=13.9",
     "python-dotenv>=1.0",
 ]
+
+[project.urls]
+Homepage = "https://github.com/ertugrulalper/vex-triage-engine"
+Repository = "https://github.com/ertugrulalper/vex-triage-engine"
+Issues = "https://github.com/ertugrulalper/vex-triage-engine/issues"
+Changelog = "https://github.com/ertugrulalper/vex-triage-engine/blob/main/CHANGELOG.md"
 
 [project.optional-dependencies]
 dev = [
