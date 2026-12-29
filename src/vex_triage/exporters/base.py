@@ -2,19 +2,23 @@
 
 from __future__ import annotations
 
-import os
-import uuid
+import re
 from abc import ABC, abstractmethod
 from collections import Counter
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import ClassVar
+from typing import ClassVar, Final
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from vex_triage import __version__
 from vex_triage.engine.redactor import SecretRedactor
+from vex_triage.fsutil import write_private_file
 from vex_triage.models import NormalizedFinding, Severity, TriageResult, VexState
+
+_UNSAFE_FILENAME_CHARS_RE: Final[re.Pattern[str]] = re.compile(r"[^A-Za-z0-9_.-]")
+_DOT_RUN_RE: Final[re.Pattern[str]] = re.compile(r"\.{2,}")
+_MAX_STEM_CHARS: Final[int] = 100
 
 _REPORT_SECRET_REDACTOR = SecretRedactor(
     max_field_chars=1_000_000,
@@ -112,44 +116,23 @@ class TriageReportBundle(BaseModel):
         return {sev: counts.get(sev, 0) for sev in Severity}
 
 
+def sanitize_report_stem(stem: str, *, fallback: str = "vex-report") -> str:
+    """Sanitize an untrusted report stem into a safe, traversal-free single filename stem."""
+    cleaned = _UNSAFE_FILENAME_CHARS_RE.sub("_", stem.strip())
+    cleaned = _DOT_RUN_RE.sub("_", cleaned).strip("._-")[:_MAX_STEM_CHARS].strip("._-")
+    if not cleaned:
+        return fallback
+    return cleaned
+
+
 def write_secure_file(path: Path, content: str) -> Path:
-    """Write a text file atomically with restrictive 0o600 permissions on POSIX."""
-    raw = str(path)
-    if "\x00" in raw or not raw.strip():
-        msg = "Output file path is invalid."
-        raise ValueError(msg)
+    """Write a text file atomically with ``0o600`` permissions applied at creation time.
 
-    if path.exists():
-        if path.is_symlink():
-            msg = f"Refusing to write through symlink: '{path}'."
-            raise ValueError(msg)
-        if path.is_dir():
-            msg = f"Output path is a directory, not a file: '{path}'."
-            raise ValueError(msg)
-
-    parent = path.parent
-    parent.mkdir(parents=True, exist_ok=True)
-
-    tmp_path = parent / f".{path.name}.{uuid.uuid4().hex}.tmp"
-    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
-    if hasattr(os, "O_NOFOLLOW"):
-        flags |= os.O_NOFOLLOW
-
-    fd = os.open(tmp_path, flags, 0o600)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            handle.write(content)
-            handle.flush()
-        if os.name == "posix":
-            tmp_path.chmod(0o600)
-        tmp_path.replace(path)
-        if os.name == "posix":
-            path.chmod(0o600)
-    except BaseException:
-        tmp_path.unlink(missing_ok=True)
-        raise
-
-    return path
+    Symlink, directory, non-regular-file, and symlinked-parent targets are rejected; the
+    temporary file is created exclusively in the target directory so no permissive-mode
+    window exists.
+    """
+    return write_private_file(path, content, nofollow_parent=True)
 
 
 class BaseExporter(ABC):
@@ -161,11 +144,7 @@ class BaseExporter(ABC):
 
     def default_filename(self, stem: str = "vex-report") -> str:
         """Build a clean output filename for this exporter using the given stem."""
-        safe_stem = "".join(
-            ch if (ch.isalnum() or ch in {"-", "_", "."}) else "_" for ch in stem.strip()
-        ).strip(".")
-        if not safe_stem:
-            safe_stem = "vex-report"
+        safe_stem = sanitize_report_stem(stem)
         return f"{safe_stem}{self.file_extension}"
 
     @abstractmethod

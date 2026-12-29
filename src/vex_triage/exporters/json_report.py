@@ -30,7 +30,10 @@ class JsonReportExporter(BaseExporter):
         for raw_finding, result in bundle.pairs():
             clean_finding = sanitize_finding_for_report(raw_finding)
             triage_dump = result.model_dump(mode="json")
+            triage_dump["finding_id"] = clean_finding.id
+            triage_dump["vulnerability_name"] = sanitize_text_for_report(result.vulnerability_name)
             triage_dump["detail"] = sanitize_text_for_report(result.detail)
+            triage_dump["model_used"] = sanitize_text_for_report(result.model_used)
             if result.remediation is not None:
                 triage_dump["remediation"] = sanitize_text_for_report(result.remediation)
 
@@ -44,8 +47,8 @@ class JsonReportExporter(BaseExporter):
         return {
             "schema_version": "1.0",
             "metadata": {
-                "target_name": bundle.target_name,
-                "scanner": bundle.scanner,
+                "target_name": sanitize_text_for_report(bundle.target_name),
+                "scanner": sanitize_text_for_report(bundle.scanner),
                 "generated_at": iso_utc(bundle.generated_at),
                 "tool": "vex-triage-engine",
                 "tool_version": bundle.tool_version,

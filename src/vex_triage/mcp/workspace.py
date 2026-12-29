@@ -7,6 +7,8 @@ import stat
 from pathlib import Path
 from typing import Final
 
+from vex_triage.fsutil import reject_symlinked_components
+
 WORKSPACE_ROOT_ENV_VAR: Final[str] = "VEX_TRIAGE_WORKSPACE_ROOT"
 
 
@@ -15,18 +17,26 @@ class WorkspaceBoundaryError(Exception):
 
 
 def _validate_raw_string(raw: str, *, label: str) -> str:
-    """Reject empty strings and embedded null bytes."""
+    """Reject empty strings, embedded null bytes, and ASCII control characters."""
     if not isinstance(raw, str):
         msg = f"{label} must be a string."
         raise WorkspaceBoundaryError(msg)
     if "\x00" in raw:
         msg = f"{label} contains an illegal null byte."
         raise WorkspaceBoundaryError(msg)
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in raw):
+        msg = f"{label} contains illegal control characters."
+        raise WorkspaceBoundaryError(msg)
     stripped = raw.strip()
     if not stripped:
         msg = f"{label} cannot be empty."
         raise WorkspaceBoundaryError(msg)
     return stripped
+
+
+def _has_trailing_slash(raw: str) -> bool:
+    cleaned = raw.strip()
+    return len(cleaned) > 1 and cleaned.endswith(("/", "\\"))
 
 
 def resolve_workspace_root(workspace_root: Path | str | None = None) -> Path:
@@ -44,23 +54,35 @@ def resolve_workspace_root(workspace_root: Path | str | None = None) -> Path:
             candidate = Path.cwd()
 
     try:
-        resolved = candidate.resolve(strict=False)
+        reject_symlinked_components(candidate, label="workspace root")
+    except ValueError as exc:
+        raise WorkspaceBoundaryError(str(exc)) from None
+
+    try:
+        st = candidate.lstat()
+    except FileNotFoundError:
+        msg = f"Workspace root does not exist: '{candidate}'."
+        raise WorkspaceBoundaryError(msg) from None
+    except OSError as exc:
+        msg = f"Failed to inspect workspace root '{candidate}': {exc}"
+        raise WorkspaceBoundaryError(msg) from exc
+
+    if stat.S_ISLNK(st.st_mode):
+        msg = f"Workspace root must not be a symlink: '{candidate}'."
+        raise WorkspaceBoundaryError(msg)
+    if not stat.S_ISDIR(st.st_mode):
+        msg = f"Workspace root is not a directory: '{candidate}'."
+        raise WorkspaceBoundaryError(msg)
+
+    try:
+        return candidate.resolve(strict=True)
     except OSError as exc:
         msg = f"Failed to resolve workspace root '{candidate}': {exc}"
         raise WorkspaceBoundaryError(msg) from exc
 
-    if not resolved.exists():
-        msg = f"Workspace root does not exist: '{resolved}'."
-        raise WorkspaceBoundaryError(msg)
-    if not resolved.is_dir():
-        msg = f"Workspace root is not a directory: '{resolved}'."
-        raise WorkspaceBoundaryError(msg)
-
-    return resolved
-
 
 class WorkspaceGuard:
-    """Enforces strict canonical and symlink-aware workspace containment."""
+    """Enforces strict canonical and symlink-free workspace containment."""
 
     def __init__(self, root: Path | None = None) -> None:
         self._root: Path = resolve_workspace_root(root)
@@ -70,11 +92,27 @@ class WorkspaceGuard:
         """Canonical absolute path of the sandboxed workspace root."""
         return self._root
 
-    def _prepare_candidate(self, raw_path: str, *, label: str) -> Path:
-        """Validate raw input, reject path traversal, and anchor relative paths to root."""
+    def _prepare_candidate(
+        self,
+        raw_path: str,
+        *,
+        label: str,
+        reject_trailing_slash: bool,
+    ) -> Path:
+        """Validate raw input, reject trailing slashes and traversal, and anchor to root."""
         cleaned = _validate_raw_string(raw_path, label=label)
-        parsed = Path(cleaned)
+        if reject_trailing_slash and _has_trailing_slash(cleaned):
+            msg = f"{label} '{raw_path}' must not have a trailing slash."
+            raise WorkspaceBoundaryError(msg)
 
+        # Explicitly reject raw '..' segments even before Path normalization.
+        normalized_seps = cleaned.replace("\\", "/")
+        raw_segments = [seg for seg in normalized_seps.split("/") if seg]
+        if ".." in raw_segments:
+            msg = f"{label} '{raw_path}' contains forbidden path traversal ('..')."
+            raise WorkspaceBoundaryError(msg)
+
+        parsed = Path(cleaned)
         if ".." in parsed.parts:
             msg = f"{label} '{raw_path}' contains forbidden path traversal ('..')."
             raise WorkspaceBoundaryError(msg)
@@ -90,7 +128,7 @@ class WorkspaceGuard:
         raw_path: str,
         for_write_dir: bool,
     ) -> Path:
-        """Canonicalize candidate and ensure candidate and every ancestor/symlink stay in root."""
+        """Canonicalize candidate and reject any escape, symlink, or non-directory ancestor."""
         try:
             resolved = candidate.resolve(strict=False)
         except OSError as exc:
@@ -103,10 +141,17 @@ class WorkspaceGuard:
             )
             raise WorkspaceBoundaryError(msg)
 
-        # Inspect every path component from candidate up to the workspace root so no
-        # intermediate symlink can hop outside the workspace or point to a broken target.
+        # Reject symlinks anywhere along the lexical path (including symlinked parent
+        # directories above or inside the workspace, and symlinked target files/dirs).
+        try:
+            lexical_abs = reject_symlinked_components(candidate, label="workspace path")
+        except ValueError as exc:
+            raise WorkspaceBoundaryError(f"Access denied: {exc}") from None
+
+        # Walk from candidate up to workspace root to verify ancestry and ensure all
+        # existing intermediate ancestors are real directories (never files, FIFOs, etc.).
         chain: list[Path] = []
-        current = candidate
+        current = lexical_abs
         reached_root = False
         while True:
             current_resolved = current.resolve(strict=False)
@@ -126,47 +171,23 @@ class WorkspaceGuard:
             )
             raise WorkspaceBoundaryError(msg)
 
-        # Inspect from shallowest (closest to root) down to candidate.
-        for component in reversed(chain):
-            comp_resolved = component.resolve(strict=False)
-            if not comp_resolved.is_relative_to(self._root):
-                msg = (
-                    f"Access denied: path component '{component.name}' in '{raw_path}' "
-                    f"escapes workspace root '{self._root}'."
-                )
+        for idx, component in enumerate(reversed(chain)):
+            is_leaf = idx == (len(chain) - 1)
+            try:
+                st = component.lstat()
+            except FileNotFoundError:
+                continue
+            except OSError as exc:
+                msg = f"Unable to inspect path component '{component.name}' in '{raw_path}': {exc}"
+                raise WorkspaceBoundaryError(msg) from exc
+
+            if stat.S_ISLNK(st.st_mode):
+                msg = f"Access denied: symlink '{component.name}' in '{raw_path}' is not permitted."
                 raise WorkspaceBoundaryError(msg)
 
-            if component.is_symlink():
-                try:
-                    raw_link_target = component.readlink()
-                except OSError as exc:
-                    msg = f"Unable to inspect symlink '{component.name}' in '{raw_path}': {exc}"
-                    raise WorkspaceBoundaryError(msg) from exc
-
-                hop_target = (
-                    raw_link_target
-                    if raw_link_target.is_absolute()
-                    else (component.parent / raw_link_target)
-                )
-                hop_resolved = hop_target.resolve(strict=False)
-                if not hop_resolved.is_relative_to(self._root):
-                    msg = (
-                        f"Access denied: symlink '{component.name}' in '{raw_path}' "
-                        f"points outside workspace root '{self._root}'."
-                    )
-                    raise WorkspaceBoundaryError(msg)
-
-                if for_write_dir and not component.exists():
-                    msg = (
-                        f"Access denied: write directory '{raw_path}' traverses a broken "
-                        f"symlink '{component.name}'."
-                    )
-                    raise WorkspaceBoundaryError(msg)
-
-            if for_write_dir and component.exists() and not component.is_dir():
+            if (not is_leaf or for_write_dir) and not stat.S_ISDIR(st.st_mode):
                 msg = (
-                    f"Invalid write directory '{raw_path}': '{component.name}' already exists "
-                    "and is not a directory."
+                    f"Invalid path '{raw_path}': '{component.name}' exists and is not a directory."
                 )
                 raise WorkspaceBoundaryError(msg)
 
@@ -174,7 +195,11 @@ class WorkspaceGuard:
 
     def resolve_read_path(self, raw_path: str) -> Path:
         """Resolve and validate an existing regular file strictly inside the workspace root."""
-        candidate = self._prepare_candidate(raw_path, label="File path")
+        candidate = self._prepare_candidate(
+            raw_path,
+            label="File path",
+            reject_trailing_slash=True,
+        )
         resolved = self._verify_components_within_root(
             candidate,
             raw_path=raw_path,
@@ -186,7 +211,7 @@ class WorkspaceGuard:
             raise WorkspaceBoundaryError(msg)
 
         try:
-            st = resolved.stat()
+            st = resolved.lstat()
         except FileNotFoundError:
             msg = f"File not found inside workspace: '{raw_path}'."
             raise WorkspaceBoundaryError(msg) from None
@@ -194,6 +219,9 @@ class WorkspaceGuard:
             msg = f"Unable to access file '{raw_path}': {exc}"
             raise WorkspaceBoundaryError(msg) from exc
 
+        if stat.S_ISLNK(st.st_mode):
+            msg = f"Access denied: path '{raw_path}' is a symlink."
+            raise WorkspaceBoundaryError(msg)
         if not stat.S_ISREG(st.st_mode):
             msg = f"Path '{raw_path}' is not a regular file."
             raise WorkspaceBoundaryError(msg)
@@ -202,14 +230,29 @@ class WorkspaceGuard:
 
     def resolve_write_dir(self, raw_path: str) -> Path:
         """Resolve and validate a target output/cache directory strictly inside workspace root."""
-        candidate = self._prepare_candidate(raw_path, label="Directory path")
+        candidate = self._prepare_candidate(
+            raw_path,
+            label="Directory path",
+            reject_trailing_slash=True,
+        )
         resolved = self._verify_components_within_root(
             candidate,
             raw_path=raw_path,
             for_write_dir=True,
         )
 
-        if resolved.exists() and not resolved.is_dir():
+        try:
+            st = resolved.lstat()
+        except FileNotFoundError:
+            return resolved
+        except OSError as exc:
+            msg = f"Unable to inspect write directory '{raw_path}': {exc}"
+            raise WorkspaceBoundaryError(msg) from exc
+
+        if stat.S_ISLNK(st.st_mode):
+            msg = f"Write target '{raw_path}' must not be a symlink."
+            raise WorkspaceBoundaryError(msg)
+        if not stat.S_ISDIR(st.st_mode):
             msg = f"Write target '{raw_path}' exists and is not a directory."
             raise WorkspaceBoundaryError(msg)
 

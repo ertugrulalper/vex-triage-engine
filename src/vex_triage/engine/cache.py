@@ -2,21 +2,32 @@
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import os
 import re
-import uuid
+import stat
 from pathlib import Path
 from typing import Final
 
 from pydantic import ValidationError
 
 from vex_triage.engine.prompts import PROMPT_VERSION
+from vex_triage.fsutil import (
+    SUPPORTS_DIR_FD,
+    open_directory_nofollow,
+    read_regular_file_bounded,
+    reject_symlinked_components,
+    write_private_file,
+)
 from vex_triage.models import TriageResult
 
 DEFAULT_CACHE_DIR: Final[Path] = Path(".vex-triage-cache")
 _SHA256_HEX_RE: Final[re.Pattern[str]] = re.compile(r"^[0-9a-f]{64}$")
+_ENTRY_NAME_RE: Final[re.Pattern[str]] = re.compile(r"^[0-9a-f]{64}\.json$")
+_TMP_NAME_RE: Final[re.Pattern[str]] = re.compile(r"^\.[0-9a-f]{64}\.[0-9a-f]{32}\.tmp$")
+MAX_CACHE_ENTRY_BYTES: Final[int] = 1024 * 1024
 
 
 def compute_cache_key(
@@ -34,22 +45,30 @@ def compute_cache_key(
 
 
 def _validate_cache_dir(cache_dir: Path) -> Path:
-    """Reject null bytes, filesystem roots, or symlinked cache directories."""
+    """Reject null bytes, filesystem roots, and symlinked cache directories or ancestors."""
     raw = str(cache_dir)
     if "\x00" in raw or not raw.strip():
         msg = "Cache directory path is invalid."
         raise ValueError(msg)
 
-    if cache_dir.exists() and cache_dir.is_symlink():
-        msg = f"Refusing to use symlinked cache directory: '{cache_dir}'."
+    absolute = reject_symlinked_components(cache_dir, label="cache directory")
+    if absolute == Path(absolute.anchor):
+        msg = f"Refusing to use filesystem root as cache directory: '{absolute}'."
         raise ValueError(msg)
 
-    resolved = cache_dir.resolve()
-    if resolved == resolved.parent:
-        msg = f"Refusing to use filesystem root as cache directory: '{resolved}'."
-        raise ValueError(msg)
+    try:
+        st = absolute.lstat()
+    except FileNotFoundError:
+        pass
+    else:
+        if stat.S_ISLNK(st.st_mode):
+            msg = f"Refusing to use symlinked cache directory: '{cache_dir}'."
+            raise ValueError(msg)
+        if not stat.S_ISDIR(st.st_mode):
+            msg = f"Cache path exists and is not a directory: '{cache_dir}'."
+            raise ValueError(msg)
 
-    return resolved
+    return absolute
 
 
 class TriageCache:
@@ -63,11 +82,9 @@ class TriageCache:
             msg = f"Invalid cache key format: '{cache_key}'."
             raise ValueError(msg)
 
-        candidate = (self.cache_dir / f"{cache_key}.json").resolve()
-        if candidate.parent != self.cache_dir:
-            msg = f"Resolved cache path escapes cache directory: '{candidate}'."
-            raise ValueError(msg)
-        return candidate
+        # The key is strictly validated hex, so the joined path cannot escape cache_dir.
+        # Deliberately not resolve()d: a symlinked entry must stay detectable, not followed.
+        return self.cache_dir / f"{cache_key}.json"
 
     def key_for(
         self,
@@ -88,16 +105,18 @@ class TriageCache:
         cache_key = self.key_for(fingerprint, model_name, prompt_version)
         path = self._entry_path(cache_key)
 
-        if not path.exists() or path.is_symlink() or not path.is_file():
-            return None
-
         try:
-            raw_text = path.read_text(encoding="utf-8")
-            parsed = json.loads(raw_text)
+            raw = read_regular_file_bounded(
+                path,
+                max_bytes=MAX_CACHE_ENTRY_BYTES,
+                follow_symlinks=False,
+            )
+            parsed = json.loads(raw.decode("utf-8"))
             if not isinstance(parsed, dict):
                 return None
             return TriageResult.model_validate(parsed)
-        except (OSError, UnicodeDecodeError, ValueError, ValidationError):
+        except (OSError, OverflowError, RecursionError, ValueError, ValidationError):
+            # Missing, symlinked, special, oversized, or corrupt entries are plain cache misses.
             return None
 
     def has(
@@ -120,39 +139,68 @@ class TriageCache:
 
         entries: list[Path] = []
         for child in sorted(self.cache_dir.iterdir()):
-            if child.is_symlink() or not child.is_file():
-                continue
-            if child.suffix == ".json" and _SHA256_HEX_RE.fullmatch(child.stem):
+            if _ENTRY_NAME_RE.fullmatch(child.name) and _is_plain_file(child):
                 entries.append(child)
         return entries
 
     def clear(self) -> int:
-        """Safely remove all cached JSON entries (without following symlinks) and return count."""
-        if not self.cache_dir.exists():
-            return 0
+        """Remove cached entries and stale temp files without following symlinks.
+
+        Only files matching the cache's own naming scheme are touched, so pointing the cache
+        at a directory containing unrelated data never deletes that data. Returns the number
+        of cache entries removed.
+        """
         if self.cache_dir.is_symlink():
             msg = f"Refusing to clear symlinked cache directory: '{self.cache_dir}'."
             raise ValueError(msg)
+        if not self.cache_dir.exists():
+            return 0
         if not self.cache_dir.is_dir():
             msg = f"Cache path is not a directory: '{self.cache_dir}'."
             raise ValueError(msg)
 
-        removed = 0
-        for entry in self.list_entries():
-            entry.unlink(missing_ok=True)
-            removed += 1
+        removed = self._clear_via_dir_fd() if SUPPORTS_DIR_FD else self._clear_portable()
 
-        # Clean up any stale temporary write files left behind by interrupted writes.
-        for child in self.cache_dir.iterdir():
-            if not child.is_symlink() and child.is_file() and child.name.endswith(".tmp"):
-                child.unlink(missing_ok=True)
-
-        # Remove the directory itself only if it is now completely empty.
-        try:
-            next(self.cache_dir.iterdir())
-        except StopIteration:
+        # Remove the directory itself only if it is now completely empty (rmdir never
+        # follows a symlink and fails on a non-empty directory).
+        with contextlib.suppress(OSError):
             self.cache_dir.rmdir()
 
+        return removed
+
+    def _clear_via_dir_fd(self) -> int:
+        """Delete entries relative to a pinned, no-follow directory descriptor."""
+        removed = 0
+        dir_fd = open_directory_nofollow(self.cache_dir, label="cache directory")
+        try:
+            with os.scandir(dir_fd) as scanner:
+                names = [
+                    entry.name
+                    for entry in scanner
+                    if entry.is_file(follow_symlinks=False)
+                    and (_ENTRY_NAME_RE.fullmatch(entry.name) or _TMP_NAME_RE.fullmatch(entry.name))
+                ]
+            for name in names:
+                try:
+                    os.unlink(name, dir_fd=dir_fd)
+                except FileNotFoundError:
+                    continue
+                if _ENTRY_NAME_RE.fullmatch(name):
+                    removed += 1
+        finally:
+            os.close(dir_fd)
+        return removed
+
+    def _clear_portable(self) -> int:
+        removed = 0
+        for child in sorted(self.cache_dir.iterdir()):
+            if not (_ENTRY_NAME_RE.fullmatch(child.name) or _TMP_NAME_RE.fullmatch(child.name)):
+                continue
+            if not _is_plain_file(child):
+                continue
+            child.unlink(missing_ok=True)
+            if _ENTRY_NAME_RE.fullmatch(child.name):
+                removed += 1
         return removed
 
     def put(
@@ -166,33 +214,24 @@ class TriageCache:
         cache_key = self.key_for(fingerprint, model_name, prompt_version)
         target_path = self._entry_path(cache_key)
 
-        self.cache_dir.mkdir(parents=True, exist_ok=True)
-        if os.name == "posix":
-            self.cache_dir.chmod(0o700)
-
-        if target_path.exists() and target_path.is_symlink():
-            msg = f"Refusing to overwrite symlinked cache entry: '{target_path}'."
+        if self.cache_dir.is_symlink():
+            msg = f"Refusing to use symlinked cache directory: '{self.cache_dir}'."
             raise ValueError(msg)
+        self.cache_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        if os.name == "posix":
+            dir_fd = open_directory_nofollow(self.cache_dir, label="cache directory")
+            try:
+                os.fchmod(dir_fd, 0o700)
+            finally:
+                os.close(dir_fd)
 
         serialized = result.model_dump_json(indent=2) + "\n"
-        tmp_path = self.cache_dir / f".{cache_key}.{uuid.uuid4().hex}.tmp"
+        return write_private_file(target_path, serialized, nofollow_parent=True)
 
-        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
-        if hasattr(os, "O_NOFOLLOW"):
-            flags |= os.O_NOFOLLOW
 
-        fd = os.open(tmp_path, flags, 0o600)
-        try:
-            with os.fdopen(fd, "w", encoding="utf-8") as handle:
-                handle.write(serialized)
-                handle.flush()
-            if os.name == "posix":
-                tmp_path.chmod(0o600)
-            tmp_path.replace(target_path)
-            if os.name == "posix":
-                target_path.chmod(0o600)
-        except BaseException:
-            tmp_path.unlink(missing_ok=True)
-            raise
-
-        return target_path
+def _is_plain_file(path: Path) -> bool:
+    """Return True only for regular files that are not symlinks (never follows links)."""
+    try:
+        return stat.S_ISREG(path.lstat().st_mode)
+    except OSError:
+        return False

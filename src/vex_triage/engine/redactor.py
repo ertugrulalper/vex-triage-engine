@@ -20,13 +20,29 @@ _SENSITIVE_FIELD_NAMES: Final[frozenset[str]] = frozenset(
     {
         "password",
         "passwd",
+        "pwd",
         "secret",
+        "client_secret",
         "token",
+        "auth_token",
+        "id_token",
+        "refresh_token",
+        "csrf_token",
+        "xsrf_token",
         "api_key",
         "apikey",
+        "x_api_key",
+        "x_goog_api_key",
+        "x_auth_token",
+        "x_csrf_token",
+        "x_xsrf_token",
+        "x_access_token",
         "access_token",
         "session_id",
         "sessionid",
+        "private_key",
+        "sig",
+        "signature",
     }
 )
 
@@ -37,53 +53,84 @@ _AUTH_HEADER_NAMES: Final[frozenset[str]] = frozenset(
     }
 )
 
-_COOKIE_HEADER_NAMES: Final[frozenset[str]] = frozenset(
+_SECRET_HEADER_NAMES: Final[frozenset[str]] = frozenset(
     {
         "cookie",
         "set-cookie",
+        "x-api-key",
+        "x-goog-api-key",
+        "x-auth-token",
+        "x-csrf-token",
+        "x-xsrf-token",
+        "x-access-token",
+        "api-key",
     }
 )
 
-_PEM_PRIVATE_KEY_RE: Final[re.Pattern[str]] = re.compile(
-    r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----"
+_SENSITIVE_KEY_PATTERN: Final[str] = (
+    r"(?:password|passwd|pwd|secret|client[_-]?secret|token|auth[_-]?token|"
+    r"id[_-]?token|refresh[_-]?token|csrf[_-]?token|xsrf[_-]?token|api[_-]?key|"
+    r"x[_-]?api[_-]?key|x[_-]?goog[_-]?api[_-]?key|x[_-]?auth[_-]?token|"
+    r"x[_-]?csrf[_-]?token|x[_-]?xsrf[_-]?token|x[_-]?access[_-]?token|"
+    r"access[_-]?token|session[_-]?id|private[_-]?key|sig|signature)"
 )
 
+_PEM_BEGIN_RE: Final[re.Pattern[str]] = re.compile(r"-----BEGIN [A-Z0-9 ]{0,40}?PRIVATE KEY-----")
+_PEM_END_RE: Final[re.Pattern[str]] = re.compile(r"-----END [A-Z0-9 ]{0,40}?PRIVATE KEY-----")
+
 _AUTH_HEADER_LINE_RE: Final[re.Pattern[str]] = re.compile(
-    r"(?im)^((?:Proxy-)?Authorization\s*:\s*)(?:(Bearer|Basic|Digest|Token)\s+)?([^\r\n]+)(?=\r?$)"
+    r"(?im)^([ \t]*+(?:Proxy-)?Authorization[ \t]*+:[ \t]*+)"
+    r"(?:(Bearer|Basic|Digest|Token)[ \t]++)?([^\r\n \t][^\r\n]*+)"
 )
 
 _AUTH_INLINE_SCHEME_RE: Final[re.Pattern[str]] = re.compile(
-    r"(?i)\b((?:Bearer|Basic|Digest|Token)\s+)([A-Za-z0-9._~+/=-]{8,})"
+    r"(?i)\b((?:Bearer|Basic|Digest|Token)[ \t]++)([A-Za-z0-9._~+/=-]{8,}+)"
 )
 
-_COOKIE_HEADER_LINE_RE: Final[re.Pattern[str]] = re.compile(
-    r"(?im)^((?:Set-)?Cookie\s*:\s*)([^\r\n]+)(?=\r?$)"
+_SECRET_HEADER_LINE_RE: Final[re.Pattern[str]] = re.compile(
+    r"(?im)^([ \t]*+(?:(?:Set-)?Cookie|X-API-Key|X-Goog-API-Key|X-Auth-Token|"
+    r"X-CSRF-Token|X-XSRF-Token|X-Access-Token|API-Key)[ \t]*+:[ \t]*+)([^\r\n \t][^\r\n]*+)"
 )
 
 _JWT_RE: Final[re.Pattern[str]] = re.compile(
-    r"\beyJ[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}\b"
+    r"\beyJ[A-Za-z0-9_-]{4,}+\.[A-Za-z0-9_-]{4,}+\.[A-Za-z0-9_-]{4,}+(?![\w-])"
 )
 
 _AWS_ACCESS_KEY_RE: Final[re.Pattern[str]] = re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b")
 
-_GITHUB_CLASSIC_TOKEN_RE: Final[re.Pattern[str]] = re.compile(r"\bgh[pousr]_[A-Za-z0-9]{12,}\b")
+_GITHUB_CLASSIC_TOKEN_RE: Final[re.Pattern[str]] = re.compile(r"\bgh[pousr]_[A-Za-z0-9]{12,}+\b")
 
-_GITHUB_PAT_RE: Final[re.Pattern[str]] = re.compile(r"\bgithub_pat_[A-Za-z0-9_]{12,}\b")
+_GITHUB_PAT_RE: Final[re.Pattern[str]] = re.compile(r"\bgithub_pat_[A-Za-z0-9_]{12,}+\b")
 
-_GITLAB_TOKEN_RE: Final[re.Pattern[str]] = re.compile(r"\bglpat-[A-Za-z0-9_-]{10,}\b")
+_GITLAB_TOKEN_RE: Final[re.Pattern[str]] = re.compile(r"\bglpat-[A-Za-z0-9_-]{10,}+(?![\w-])")
 
-_GENERIC_SK_KEY_RE: Final[re.Pattern[str]] = re.compile(
-    r"\bsk-(?:proj-|live-|test-|ant-[A-Za-z0-9_-]*-)?[A-Za-z0-9_-]{12,}\b"
+_GENERIC_SK_KEY_RE: Final[re.Pattern[str]] = re.compile(r"\bsk-[A-Za-z0-9_-]{12,}+(?![\w-])")
+
+_GOOGLE_API_KEY_RE: Final[re.Pattern[str]] = re.compile(r"\bAIza[0-9A-Za-z_-]{16,}+(?![\w-])")
+
+_ESCAPED_JSON_SECRET_FIELD_RE: Final[re.Pattern[str]] = re.compile(
+    rf"(?i)(\\++[\"']{_SENSITIVE_KEY_PATTERN}\\++[\"'][ \t\r\n]*+:[ \t\r\n]*+\\++[\"'])"
+    r"([^\"'\\\r\n]++)(\\++[\"'])"
 )
 
-_GOOGLE_API_KEY_RE: Final[re.Pattern[str]] = re.compile(r"\bAIza[0-9A-Za-z_-]{16,}\b")
+_DOUBLE_QUOTED_JSON_SECRET_RE: Final[re.Pattern[str]] = re.compile(
+    rf'(?i)((?<!\\)"{_SENSITIVE_KEY_PATTERN}"[ \t\r\n]*+:[ \t\r\n]*+")'
+    r'((?:[^"\\\r\n]|\\.)++)(")'
+)
 
-_JSON_SECRET_FIELD_RE: Final[re.Pattern[str]] = re.compile(
-    r"""(?i)(["'](?:password|passwd|secret|token|api[_-]?key|access[_-]?token|session[_-]?id)["']\s*:\s*["'])([^"']+)(["'])"""
+_SINGLE_QUOTED_JSON_SECRET_RE: Final[re.Pattern[str]] = re.compile(
+    rf"(?i)((?<!\\)'{_SENSITIVE_KEY_PATTERN}'[ \t\r\n]*+:[ \t\r\n]*+')"
+    r"((?:[^'\\\r\n]|\\.)++)(')"
+)
+
+_URLENCODED_KV_SECRET_RE: Final[re.Pattern[str]] = re.compile(
+    rf"(?i)((?:%3f|%26){_SENSITIVE_KEY_PATTERN}%3d)"
+    r"((?:(?!%26)[^\s&;'\"\\\r\n#<>)\]])++)"
 )
 
 _KV_SECRET_FIELD_RE: Final[re.Pattern[str]] = re.compile(
-    r"""(?i)((?:^|[?&;\s])(?:password|passwd|secret|token|api[_-]?key|access[_-]?token|session[_-]?id)\s*=\s*)([^\s&;'"\r\n]+)"""
+    rf"(?i)((?:^|[?&;\s\"'(]){_SENSITIVE_KEY_PATTERN}[ \t]*+=[ \t]*+)"
+    r"([^\s&;'\"\\\r\n#<>)\]]++)"
 )
 
 
@@ -114,6 +161,32 @@ def _redact_auth_value(value: str) -> tuple[str, int]:
     return REDACTED_PLACEHOLDER, 1
 
 
+def _redact_pem_blocks(text: str) -> tuple[str, int]:
+    """Scrub PEM private key blocks in strictly O(N) time without regex backtracking."""
+    if "PRIVATE KEY-----" not in text or "-----BEGIN " not in text or "-----END " not in text:
+        return text, 0
+
+    parts: list[str] = []
+    cursor = 0
+    count = 0
+    while True:
+        begin_match = _PEM_BEGIN_RE.search(text, cursor)
+        if begin_match is None:
+            break
+        end_match = _PEM_END_RE.search(text, begin_match.end())
+        if end_match is None:
+            break
+        parts.append(text[cursor : begin_match.start()])
+        parts.append(REDACTED_PLACEHOLDER)
+        count += 1
+        cursor = end_match.end()
+
+    if count == 0:
+        return text, 0
+    parts.append(text[cursor:])
+    return "".join(parts), count
+
+
 def redact_text(
     text: str,
     *,
@@ -136,13 +209,9 @@ def redact_text(
             result = result.replace(secret, REDACTED_PLACEHOLDER)
             count += occurrences
 
-    # 2. PEM private key blocks (multiline).
-    def _replace_pem(_match: re.Match[str]) -> str:
-        nonlocal count
-        count += 1
-        return REDACTED_PLACEHOLDER
-
-    result = _PEM_PRIVATE_KEY_RE.sub(_replace_pem, result)
+    # 2. PEM private key blocks (multiline, strictly linear-time).
+    result, pem_count = _redact_pem_blocks(result)
+    count += pem_count
 
     # 3. HTTP Authorization / Proxy-Authorization header lines.
     def _replace_auth_line(match: re.Match[str]) -> str:
@@ -159,17 +228,17 @@ def redact_text(
 
     result = _AUTH_HEADER_LINE_RE.sub(_replace_auth_line, result)
 
-    # 4. HTTP Cookie / Set-Cookie header lines (preserve header name).
-    def _replace_cookie_line(match: re.Match[str]) -> str:
+    # 4. Sensitive HTTP header lines (Cookie, Set-Cookie, X-API-Key, X-Auth-Token, X-CSRF-Token).
+    def _replace_secret_header_line(match: re.Match[str]) -> str:
         nonlocal count
         prefix = match.group(1)
-        cookie_val = match.group(2).strip()
-        if cookie_val == REDACTED_PLACEHOLDER:
+        header_val = match.group(2).strip()
+        if header_val == REDACTED_PLACEHOLDER:
             return match.group(0)
         count += 1
         return f"{prefix}{REDACTED_PLACEHOLDER}"
 
-    result = _COOKIE_HEADER_LINE_RE.sub(_replace_cookie_line, result)
+    result = _SECRET_HEADER_LINE_RE.sub(_replace_secret_header_line, result)
 
     # 5. Inline auth schemes (e.g., "Bearer eyJ..." outside header line start).
     def _replace_inline_auth(match: re.Match[str]) -> str:
@@ -196,7 +265,7 @@ def redact_text(
         result, n_subs = pattern.subn(REDACTED_PLACEHOLDER, result)
         count += n_subs
 
-    # 7. JSON-encoded sensitive fields inside string payloads.
+    # 7. JSON-encoded sensitive fields (including nested/stringified escaped JSON).
     def _replace_json_secret(match: re.Match[str]) -> str:
         nonlocal count
         val = match.group(2)
@@ -205,9 +274,14 @@ def redact_text(
         count += 1
         return f"{match.group(1)}{REDACTED_PLACEHOLDER}{match.group(3)}"
 
-    result = _JSON_SECRET_FIELD_RE.sub(_replace_json_secret, result)
+    for json_pattern in (
+        _ESCAPED_JSON_SECRET_FIELD_RE,
+        _DOUBLE_QUOTED_JSON_SECRET_RE,
+        _SINGLE_QUOTED_JSON_SECRET_RE,
+    ):
+        result = json_pattern.sub(_replace_json_secret, result)
 
-    # 8. Query string / key=value sensitive parameters.
+    # 8. Query string / key=value sensitive parameters (including URL-encoded redirects).
     def _replace_kv_secret(match: re.Match[str]) -> str:
         nonlocal count
         val = match.group(2)
@@ -216,6 +290,7 @@ def redact_text(
         count += 1
         return f"{match.group(1)}{REDACTED_PLACEHOLDER}"
 
+    result = _URLENCODED_KV_SECRET_RE.sub(_replace_kv_secret, result)
     result = _KV_SECRET_FIELD_RE.sub(_replace_kv_secret, result)
 
     return result, count
@@ -270,7 +345,7 @@ class SecretRedactor:
                 redacted_str, truncated = _truncate_text(redacted_str, self.max_field_chars)
             return redacted_str, count, truncated
 
-        if isinstance(value, list):
+        if isinstance(value, list | tuple | set):
             new_list: list[Any] = []
             total_count = 0
             any_truncated = False
@@ -282,6 +357,8 @@ class SecretRedactor:
                 new_list.append(sanitized_item)
                 total_count += c
                 any_truncated = any_truncated or trunc
+            if isinstance(value, tuple):
+                return tuple(new_list), total_count, any_truncated
             return new_list, total_count, any_truncated
 
         if isinstance(value, dict):
@@ -305,21 +382,7 @@ class SecretRedactor:
                         new_dict[key_str] = None
                     continue
 
-                if lower_key in _COOKIE_HEADER_NAMES:
-                    if isinstance(raw_val, str):
-                        if raw_val.strip() and raw_val.strip() != REDACTED_PLACEHOLDER:
-                            new_dict[key_str] = REDACTED_PLACEHOLDER
-                            total_count += 1
-                        else:
-                            new_dict[key_str] = raw_val
-                    elif raw_val is not None:
-                        new_dict[key_str] = REDACTED_PLACEHOLDER
-                        total_count += 1
-                    else:
-                        new_dict[key_str] = None
-                    continue
-
-                if norm_key in _SENSITIVE_FIELD_NAMES:
+                if lower_key in _SECRET_HEADER_NAMES or norm_key in _SENSITIVE_FIELD_NAMES:
                     if isinstance(raw_val, str):
                         if raw_val.strip() and raw_val.strip() != REDACTED_PLACEHOLDER:
                             new_dict[key_str] = REDACTED_PLACEHOLDER
@@ -415,14 +478,22 @@ class SecretRedactor:
 
         raw_dict = copy.deepcopy(finding.model_dump())
 
-        for field_name in ("title", "description", "location", "component", "version", "purl"):
+        for field_name in (
+            "id",
+            "title",
+            "scanner",
+            "description",
+            "location",
+            "component",
+            "version",
+            "purl",
+        ):
             val = raw_dict.get(field_name)
             if isinstance(val, str):
                 cleaned, c = self.redact_text(val)
                 total_redacted += c
-                if field_name in {"description", "location"}:
-                    cleaned, trunc = _truncate_text(cleaned, self.max_field_chars)
-                    any_truncated = any_truncated or trunc
+                cleaned, trunc = _truncate_text(cleaned, self.max_field_chars)
+                any_truncated = any_truncated or trunc
                 raw_dict[field_name] = cleaned
 
         if raw_dict.get("evidence") is not None:

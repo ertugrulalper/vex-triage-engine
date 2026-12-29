@@ -8,6 +8,7 @@ from vex_triage.exporters.base import (
     BaseExporter,
     TriageReportBundle,
     iso_utc,
+    sanitize_report_stem,
     write_secure_file,
 )
 from vex_triage.exporters.cyclonedx import CycloneDXExporter
@@ -57,5 +58,6 @@ __all__ = [
     "get_exporter",
     "iso_utc",
     "list_export_formats",
+    "sanitize_report_stem",
     "write_secure_file",
 ]

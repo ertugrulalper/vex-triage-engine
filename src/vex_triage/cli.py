@@ -28,6 +28,7 @@ from vex_triage import __version__
 from vex_triage.config import ProviderName, load_settings
 from vex_triage.engine import (
     DEFAULT_CACHE_DIR,
+    SecretRedactor,
     TriageCache,
     TriageEngine,
     TriageProgress,
@@ -37,6 +38,7 @@ from vex_triage.exporters import (
     TriageReportBundle,
     get_exporter,
     list_export_formats,
+    sanitize_report_stem,
 )
 from vex_triage.mcp import WorkspaceBoundaryError, run_stdio_server
 from vex_triage.models import NormalizedFinding, Severity, VexState
@@ -159,10 +161,12 @@ def check_config_command(
             verify_tls=verify_tls,
         )
     except ValidationError as exc:
+        redactor = SecretRedactor()
         err.print("[bold red]Configuration validation failed:[/bold red]")
         for error in exc.errors():
             loc = ".".join(str(part) for part in error.get("loc", ()))
-            err.print(f"  - [bold]{loc}[/bold]: {error.get('msg', 'Invalid value')}")
+            safe_msg, _ = redactor.redact_text(str(error.get("msg", "Invalid value")))
+            err.print(f"  - [bold]{escape(loc)}[/bold]: {escape(safe_msg)}")
         raise typer.Exit(code=1) from None
 
     summary = settings.masked_summary()
@@ -539,10 +543,12 @@ def triage_command(
             verify_tls=verify_tls,
         )
     except ValidationError as exc:
+        redactor = SecretRedactor()
         err.print("[bold red]Configuration validation failed:[/bold red]")
         for error in exc.errors():
             loc = ".".join(str(part) for part in error.get("loc", ()))
-            err.print(f"  - [bold]{loc}[/bold]: {error.get('msg', 'Invalid value')}")
+            safe_msg, _ = redactor.redact_text(str(error.get("msg", "Invalid value")))
+            err.print(f"  - [bold]{escape(loc)}[/bold]: {escape(safe_msg)}")
         raise typer.Exit(code=1) from None
 
     registry = create_default_registry()
@@ -643,8 +649,9 @@ def triage_command(
         err.print(f"[bold red]LLM provider error:[/bold red] {escape(str(exc))}")
         raise typer.Exit(code=1) from None
 
+    safe_stem = sanitize_report_stem(report_file.stem)
     bundle = TriageReportBundle(
-        target_name=report_file.stem,
+        target_name=safe_stem,
         scanner=parser_key,
         findings=run_result.findings,
         results=run_result.results,
@@ -654,7 +661,7 @@ def triage_command(
     written_files: list[tuple[str, Path]] = []
     try:
         for exporter in selected_exporters:
-            target_path = output_dir / exporter.default_filename(report_file.stem)
+            target_path = output_dir / exporter.default_filename(safe_stem)
             written_path = exporter.write(bundle, target_path)
             written_files.append((exporter.format_name, written_path))
     except (OSError, ValueError) as exc:

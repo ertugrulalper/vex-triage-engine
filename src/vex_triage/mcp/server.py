@@ -4,13 +4,14 @@ from __future__ import annotations
 
 import logging
 import sys
+import warnings
 from collections import Counter
 from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any, Final
 
 from mcp.server.mcpserver import MCPServer
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
 from vex_triage import __version__
 from vex_triage.config import TriageSettings, load_settings
@@ -25,6 +26,7 @@ from vex_triage.exporters import (
     TriageReportBundle,
     get_exporter,
     list_export_formats,
+    sanitize_report_stem,
 )
 from vex_triage.mcp.workspace import WorkspaceBoundaryError, WorkspaceGuard
 from vex_triage.models import (
@@ -46,6 +48,11 @@ DEFAULT_INSPECT_LIMIT: Final[int] = 50
 MIN_INSPECT_LIMIT: Final[int] = 1
 MAX_INSPECT_LIMIT: Final[int] = 200
 MAX_TRIAGE_SUMMARY_ITEMS: Final[int] = 200
+MAX_EXPORT_ASSESSMENTS: Final[int] = 5_000
+MAX_MCP_TRIAGE_FINDINGS: Final[int] = 1_000
+MAX_EXPORT_FORMATS: Final[int] = 16
+MAX_ASSESSOR_NAME_CHARS: Final[int] = 128
+MAX_SCANNER_NAME_CHARS: Final[int] = 64
 DEFAULT_MCP_EXPORT_FORMATS: Final[tuple[str, ...]] = ("cyclonedx", "markdown")
 
 _SEVERITY_ORDER: Final[tuple[Severity, ...]] = (
@@ -80,11 +87,13 @@ class _AgentAssessmentInput(BaseModel):
     finding_id: str | None = Field(
         default=None,
         min_length=1,
+        max_length=512,
         description="Finding ID from the parsed scanner report.",
     )
     fingerprint: str | None = Field(
         default=None,
         min_length=1,
+        max_length=128,
         description="Deterministic SHA-256 finding fingerprint from inspect_scan_report.",
     )
     state: VexState = Field(..., description="Official CycloneDX v1.6 analysis state.")
@@ -101,26 +110,92 @@ class _AgentAssessmentInput(BaseModel):
     detail: str = Field(
         ...,
         min_length=1,
+        max_length=16_000,
         description="Technical analysis justification for the VEX decision.",
     )
     remediation: str | None = Field(
         default=None,
+        max_length=16_000,
         description="Optional remediation guidance.",
     )
 
+    @field_validator("confidence", mode="before")
+    @classmethod
+    def _reject_bool_confidence(cls, value: Any) -> Any:
+        if isinstance(value, bool):
+            msg = "confidence must be a numeric float in [0.0, 1.0], not a boolean."
+            raise ValueError(msg)
+        return value
+
+
+def _stderr_showwarning(
+    message: Warning | str,
+    category: type[Warning],
+    filename: str,
+    lineno: int,
+    file: Any = None,
+    line: str | None = None,
+) -> None:
+    """Route Python warnings to stderr even if a caller passes file=None or file=sys.stdout."""
+    target = sys.stderr if (file is None or file is sys.stdout) else file
+    target.write(warnings.formatwarning(message, category, filename, lineno, line))
+    target.flush()
+
 
 def _configure_stderr_logging() -> None:
-    """Ensure server diagnostics are routed strictly to stderr, never stdout."""
-    if not logger.handlers:
+    """Ensure package diagnostics and Python warnings route strictly to stderr, never stdout."""
+    pkg_logger = logging.getLogger("vex_triage")
+    for target_logger in (pkg_logger, logger):
+        target_logger.handlers = [
+            h
+            for h in target_logger.handlers
+            if not (isinstance(h, logging.StreamHandler) and h.stream is sys.stdout)
+        ]
+    if not pkg_logger.handlers:
         handler = logging.StreamHandler(sys.stderr)
         handler.setFormatter(logging.Formatter("[%(levelname)s] %(name)s: %(message)s"))
-        logger.addHandler(handler)
-    logger.propagate = False
+        pkg_logger.addHandler(handler)
+    pkg_logger.propagate = False
+    logger.propagate = True
+    warnings.showwarning = _stderr_showwarning
+
+
+def _validate_scanner_arg(scanner: object) -> str:
+    if not isinstance(scanner, str):
+        msg = "scanner must be a string."
+        raise ValueError(msg)
+    cleaned = scanner.strip()
+    if len(cleaned) > MAX_SCANNER_NAME_CHARS:
+        msg = f"scanner name exceeds maximum length of {MAX_SCANNER_NAME_CHARS} characters."
+        raise ValueError(msg)
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in cleaned):
+        msg = "scanner must not contain control characters."
+        raise ValueError(msg)
+    return cleaned or "auto"
+
+
+def _validate_bool_arg(value: object, *, name: str) -> bool:
+    if not isinstance(value, bool):
+        msg = f"{name} must be a boolean."
+        raise ValueError(msg)
+    return value
+
+
+def _validate_int_arg(value: object, *, name: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        msg = f"{name} must be an integer."
+        raise ValueError(msg)
+    return value
 
 
 def _parse_min_severity(min_severity: str | None) -> Severity | None:
     """Validate and parse an optional minimum severity filter string."""
-    if min_severity is None or not min_severity.strip():
+    if min_severity is None:
+        return None
+    if not isinstance(min_severity, str):
+        msg = "min_severity must be a string or null."
+        raise ValueError(msg)
+    if not min_severity.strip():
         return None
     normalized = min_severity.strip().lower()
     valid_map = {sev.value: sev for sev in _SEVERITY_ORDER}
@@ -145,15 +220,29 @@ def _filter_by_severity(
 
 def _resolve_exporters(formats: Sequence[str] | None) -> list[BaseExporter]:
     """Resolve and deduplicate export format names into exporter instances."""
-    raw_entries = list(DEFAULT_MCP_EXPORT_FORMATS) if formats is None else list(formats)
+    if formats is None:
+        raw_entries: list[Any] = list(DEFAULT_MCP_EXPORT_FORMATS)
+    elif isinstance(formats, str | bytes) or not isinstance(formats, Sequence):
+        msg = "formats must be a list of export format strings."
+        raise ValueError(msg)
+    else:
+        raw_entries = list(formats)
+
     if not raw_entries:
         supported = ", ".join(list_export_formats())
         msg = f"At least one export format must be specified ({supported})."
         raise ValueError(msg)
 
+    if len(raw_entries) > MAX_EXPORT_FORMATS:
+        msg = f"Too many export formats specified (max {MAX_EXPORT_FORMATS})."
+        raise ValueError(msg)
+
     exporters: list[BaseExporter] = []
     seen: set[str] = set()
     for entry in raw_entries:
+        if not isinstance(entry, str):
+            msg = "Each export format entry must be a string."
+            raise ValueError(msg)
         for token in entry.split(","):
             cleaned = token.strip().lower()
             if not cleaned or cleaned in seen:
@@ -290,10 +379,16 @@ class VexTriageMCPService:
     ) -> dict[str, Any]:
         """Parse, filter, redact, and paginate a scanner report inside the workspace."""
         try:
+            validated_limit = _validate_int_arg(limit, name="limit")
+            validated_offset = _validate_int_arg(offset, name="offset")
+            validated_scanner = _validate_scanner_arg(scanner)
             resolved_path = self.guard.resolve_read_path(file_path)
             severity_filter = _parse_min_severity(min_severity)
-            parser_key, all_findings = self.registry.parse_file(resolved_path, scanner=scanner)
-        except (WorkspaceBoundaryError, ParserError, ValueError) as exc:
+            parser_key, all_findings = self.registry.parse_file(
+                resolved_path,
+                scanner=validated_scanner,
+            )
+        except (WorkspaceBoundaryError, ParserError, OSError, TypeError, ValueError) as exc:
             return self._error_payload(exc)
 
         filtered = _filter_by_severity(all_findings, severity_filter)
@@ -306,8 +401,8 @@ class VexTriageMCPService:
         counts = Counter(item.severity for item in sorted_findings)
         severity_breakdown = {sev.value: counts.get(sev, 0) for sev in _SEVERITY_ORDER}
 
-        effective_limit = max(MIN_INSPECT_LIMIT, min(limit, MAX_INSPECT_LIMIT))
-        effective_offset = max(0, offset)
+        effective_limit = max(MIN_INSPECT_LIMIT, min(validated_limit, MAX_INSPECT_LIMIT))
+        effective_offset = max(0, validated_offset)
         page = sorted_findings[effective_offset : effective_offset + effective_limit]
 
         redactor = SecretRedactor()
@@ -365,18 +460,20 @@ class VexTriageMCPService:
         """Run a zero-egress dry-run triage plan estimating dedup, cache hits, and tokens."""
         extra_secrets: list[str] = []
         try:
+            validated_use_cache = _validate_bool_arg(use_cache, name="use_cache")
+            validated_scanner = _validate_scanner_arg(scanner)
             resolved_path = self.guard.resolve_read_path(file_path)
             severity_filter = _parse_min_severity(min_severity)
 
             resolved_cache_dir: Path | None = None
             if cache_dir is not None:
                 resolved_cache_dir = self.guard.resolve_write_dir(cache_dir)
-            elif use_cache:
+            elif validated_use_cache:
                 resolved_cache_dir = self.guard.resolve_write_dir(str(DEFAULT_CACHE_DIR))
 
             cache = (
                 TriageCache(resolved_cache_dir)
-                if use_cache and resolved_cache_dir is not None
+                if validated_use_cache and resolved_cache_dir is not None
                 else None
             )
 
@@ -386,11 +483,21 @@ class VexTriageMCPService:
                 if raw_key:
                     extra_secrets.append(raw_key)
 
-            parser_key, all_findings = self.registry.parse_file(resolved_path, scanner=scanner)
+            parser_key, all_findings = self.registry.parse_file(
+                resolved_path,
+                scanner=validated_scanner,
+            )
             filtered = _filter_by_severity(all_findings, severity_filter)
             engine = TriageEngine(settings, cache=cache)
             summary = engine.dry_run(filtered)
-        except (WorkspaceBoundaryError, ParserError, ValidationError, ValueError) as exc:
+        except (
+            WorkspaceBoundaryError,
+            ParserError,
+            ValidationError,
+            OSError,
+            TypeError,
+            ValueError,
+        ) as exc:
             return self._error_payload(exc, extra_secrets=extra_secrets)
 
         return {
@@ -428,6 +535,8 @@ class VexTriageMCPService:
         """Run async LLM VEX triage on a workspace report and write 0o600 report artifacts."""
         extra_secrets: list[str] = []
         try:
+            validated_use_cache = _validate_bool_arg(use_cache, name="use_cache")
+            validated_scanner = _validate_scanner_arg(scanner)
             resolved_path = self.guard.resolve_read_path(file_path)
             resolved_output_dir = self.guard.resolve_write_dir(output_dir)
             severity_filter = _parse_min_severity(min_severity)
@@ -449,19 +558,30 @@ class VexTriageMCPService:
                 }
 
             cache: TriageCache | None = None
-            if use_cache:
+            if validated_use_cache:
                 resolved_cache_dir = self.guard.resolve_write_dir(str(DEFAULT_CACHE_DIR))
                 cache = TriageCache(resolved_cache_dir)
 
-            parser_key, all_findings = self.registry.parse_file(resolved_path, scanner=scanner)
+            parser_key, all_findings = self.registry.parse_file(
+                resolved_path,
+                scanner=validated_scanner,
+            )
             filtered = _filter_by_severity(all_findings, severity_filter)
+            unique_count = len(_deduplicate_findings(filtered))
+            if unique_count > MAX_MCP_TRIAGE_FINDINGS:
+                msg = (
+                    f"Filtered report contains {unique_count} unique findings, exceeding "
+                    f"the MCP triage limit of {MAX_MCP_TRIAGE_FINDINGS}."
+                )
+                raise ValueError(msg)
 
             provider = self._provider_factory(settings)
             engine = TriageEngine(settings, provider=provider, cache=cache)
             run_result = await engine.triage(filtered)
 
+            safe_stem = sanitize_report_stem(resolved_path.stem)
             bundle = TriageReportBundle(
-                target_name=resolved_path.stem,
+                target_name=safe_stem,
                 scanner=parser_key,
                 findings=run_result.findings,
                 results=run_result.results,
@@ -471,7 +591,7 @@ class VexTriageMCPService:
                 bundle,
                 exporters=exporters,
                 output_dir=resolved_output_dir,
-                report_stem=resolved_path.stem,
+                report_stem=safe_stem,
             )
         except (
             WorkspaceBoundaryError,
@@ -479,6 +599,7 @@ class VexTriageMCPService:
             ValidationError,
             LLMError,
             OSError,
+            TypeError,
             ValueError,
         ) as exc:
             return self._error_payload(exc, extra_secrets=extra_secrets)
@@ -549,21 +670,40 @@ class VexTriageMCPService:
     ) -> dict[str, Any]:
         """Validate agent-authored VEX assessments and export official 0o600 VEX reports."""
         try:
+            validated_scanner = _validate_scanner_arg(scanner)
             resolved_path = self.guard.resolve_read_path(file_path)
             resolved_output_dir = self.guard.resolve_write_dir(output_dir)
             exporters = _resolve_exporters(formats)
 
-            cleaned_assessor = assessor_name.strip()
-            if not cleaned_assessor:
+            if not isinstance(assessor_name, str):
                 msg = "assessor_name must be a non-empty string."
+                raise ValueError(msg)
+            cleaned_assessor = assessor_name.strip()
+            if not cleaned_assessor or len(cleaned_assessor) > MAX_ASSESSOR_NAME_CHARS:
+                msg = (
+                    "assessor_name must be a non-empty string of at most "
+                    f"{MAX_ASSESSOR_NAME_CHARS} characters."
+                )
+                raise ValueError(msg)
+            if any(ord(ch) < 32 or ord(ch) == 127 for ch in cleaned_assessor):
+                msg = "assessor_name must not contain control characters."
                 raise ValueError(msg)
 
             if not isinstance(assessments, list) or not assessments:
                 msg = "assessments must be a non-empty list of assessment objects."
                 raise ValueError(msg)
+            if len(assessments) > MAX_EXPORT_ASSESSMENTS:
+                msg = (
+                    f"assessments count ({len(assessments)}) exceeds maximum allowed "
+                    f"limit of {MAX_EXPORT_ASSESSMENTS}."
+                )
+                raise ValueError(msg)
 
-            parser_key, all_findings = self.registry.parse_file(resolved_path, scanner=scanner)
-        except (WorkspaceBoundaryError, ParserError, ValueError) as exc:
+            parser_key, all_findings = self.registry.parse_file(
+                resolved_path,
+                scanner=validated_scanner,
+            )
+        except (WorkspaceBoundaryError, ParserError, OSError, TypeError, ValueError) as exc:
             return self._error_payload(exc)
 
         unique_findings = _deduplicate_findings(all_findings)
@@ -672,8 +812,9 @@ class VexTriageMCPService:
             }
 
         try:
+            safe_stem = sanitize_report_stem(resolved_path.stem)
             bundle = TriageReportBundle(
-                target_name=resolved_path.stem,
+                target_name=safe_stem,
                 scanner=parser_key,
                 findings=paired_findings,
                 results=validated_results,
@@ -683,7 +824,7 @@ class VexTriageMCPService:
                 bundle,
                 exporters=exporters,
                 output_dir=resolved_output_dir,
-                report_stem=resolved_path.stem,
+                report_stem=safe_stem,
             )
         except (WorkspaceBoundaryError, ValidationError, OSError, ValueError) as exc:
             return self._error_payload(exc)
@@ -807,6 +948,7 @@ def create_mcp_server(
 
 
 def run_stdio_server(*, workspace_root: Path | None = None) -> None:
-    """Start the VEX Triage Engine MCP server over stdio without writing to stdout."""
+    """Start the VEX Triage Engine MCP server over stdio without writing diagnostics to stdout."""
+    _configure_stderr_logging()
     server = create_mcp_server(workspace_root=workspace_root)
     server.run(transport="stdio")

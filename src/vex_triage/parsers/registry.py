@@ -7,6 +7,7 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Final
 
+from vex_triage.fsutil import read_regular_file_bounded
 from vex_triage.models import NormalizedFinding
 from vex_triage.parsers.base import (
     BaseParser,
@@ -92,32 +93,40 @@ class ParserRegistry:
         raise UnsupportedFormatError(msg)
 
     def load_report_data(self, path: Path) -> object:
-        """Load a JSON or newline-delimited JSONL report file with a pre-read size guard."""
-        if not path.exists():
-            msg = f"Report file not found: '{path}'."
-            raise ReportLoadError(msg)
-        if not path.is_file():
-            msg = f"Report path is not a regular file: '{path}'."
+        """Load a JSON or JSONL report file with pre-read AND while-reading size guards."""
+        raw_path_str = str(path)
+        if "\x00" in raw_path_str or not raw_path_str.strip():
+            msg = "Report file path is invalid."
             raise ReportLoadError(msg)
 
         try:
-            file_size = path.stat().st_size
-        except OSError as exc:
-            msg = f"Unable to inspect report file '{path}': {exc}"
-            raise ReportLoadError(msg) from exc
-
-        if file_size > self.max_file_size_bytes:
+            raw_bytes = read_regular_file_bounded(
+                path,
+                max_bytes=self.max_file_size_bytes,
+                follow_symlinks=True,
+            )
+        except FileNotFoundError:
+            msg = f"Report file not found: '{path}'."
+            raise ReportLoadError(msg) from None
+        except (IsADirectoryError, ValueError):
+            msg = f"Report path is not a regular file: '{path}'."
+            raise ReportLoadError(msg) from None
+        except OverflowError as exc:
+            observed = exc.args[0] if exc.args else f">{self.max_file_size_bytes}"
             msg = (
-                f"Report file '{path.name}' ({file_size} bytes) exceeds maximum allowed "
+                f"Report file '{path.name}' ({observed} bytes) exceeds maximum allowed "
                 f"size of {self.max_file_size_bytes} bytes."
             )
-            raise ReportLoadError(msg)
+            raise ReportLoadError(msg) from None
+        except OSError as exc:
+            msg = f"Failed to read report file '{path.name}': {exc.strerror or type(exc).__name__}"
+            raise ReportLoadError(msg) from None
 
         try:
-            raw_text = path.read_text(encoding="utf-8-sig")
-        except (OSError, UnicodeDecodeError) as exc:
-            msg = f"Failed to read report file '{path}': {exc}"
-            raise ReportLoadError(msg) from exc
+            raw_text = raw_bytes.decode("utf-8-sig")
+        except UnicodeDecodeError:
+            msg = f"Report file '{path.name}' is not valid UTF-8."
+            raise ReportLoadError(msg) from None
 
         stripped = raw_text.strip()
         if not stripped:
@@ -126,22 +135,31 @@ class ParserRegistry:
 
         try:
             return json.loads(stripped)
+        except RecursionError:
+            msg = f"Malformed JSON in report file '{path.name}': maximum nesting depth exceeded."
+            raise ReportLoadError(msg) from None
         except json.JSONDecodeError as primary_exc:
             lines = [line for line in stripped.splitlines() if line.strip()]
             if len(lines) <= 1:
                 msg = f"Malformed JSON in report file '{path.name}': {primary_exc.msg}"
-                raise ReportLoadError(msg) from primary_exc
+                raise ReportLoadError(msg) from None
 
             records: list[object] = []
             for line_no, line in enumerate(lines, start=1):
                 try:
                     records.append(json.loads(line))
+                except RecursionError:
+                    msg = (
+                        f"Malformed JSON/JSONL in report file '{path.name}' "
+                        f"(line {line_no}): maximum nesting depth exceeded."
+                    )
+                    raise ReportLoadError(msg) from None
                 except json.JSONDecodeError as line_exc:
                     msg = (
                         f"Malformed JSON/JSONL in report file '{path.name}' "
                         f"(line {line_no}): {line_exc.msg}"
                     )
-                    raise ReportLoadError(msg) from line_exc
+                    raise ReportLoadError(msg) from None
             return records
 
     def parse_data(

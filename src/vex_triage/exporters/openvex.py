@@ -60,6 +60,7 @@ class OpenVEXExporter(BaseExporter):
     def build_document(self, bundle: TriageReportBundle) -> dict[str, Any]:
         """Construct the OpenVEX v0.2.0 JSON dictionary."""
         statements: list[dict[str, Any]] = []
+        safe_target_name = sanitize_text_for_report(bundle.target_name)
 
         for raw_finding, result in bundle.pairs():
             finding = sanitize_finding_for_report(raw_finding)
@@ -74,7 +75,7 @@ class OpenVEXExporter(BaseExporter):
                 },
                 "products": [
                     {
-                        "@id": _product_id_for_finding(finding, bundle.target_name),
+                        "@id": _product_id_for_finding(finding, safe_target_name),
                     }
                 ],
                 "timestamp": analyzed_ts,

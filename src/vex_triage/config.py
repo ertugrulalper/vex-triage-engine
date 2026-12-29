@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import ipaddress
+import re
 from enum import StrEnum
 from typing import Any, ClassVar, Final
 from urllib.parse import urlparse
@@ -24,12 +26,72 @@ DEFAULT_PROVIDER_BASE_URLS: Final[dict[ProviderName, str]] = {
     ProviderName.GEMINI: "https://generativelanguage.googleapis.com",
 }
 
+_DNS_LABEL_RE: Final[re.Pattern[str]] = re.compile(
+    r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$"
+)
+_GEMINI_MODEL_ID_RE: Final[re.Pattern[str]] = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+
+
+def _contains_control_chars(value: str) -> bool:
+    return any(ord(ch) < 32 or ord(ch) == 127 for ch in value)
+
+
+def _is_valid_hostname(hostname: str) -> bool:
+    """Validate that hostname is a syntactically valid IPv4/IPv6 literal or RFC 1123 DNS name."""
+    if not hostname or len(hostname) > 253:
+        return False
+
+    try:
+        ipaddress.ip_address(hostname)
+    except ValueError:
+        pass
+    else:
+        return True
+
+    if hostname.startswith(".") or ".." in hostname:
+        return False
+
+    trimmed = hostname[:-1] if hostname.endswith(".") else hostname
+    if not trimmed:
+        return False
+
+    labels = trimmed.split(".")
+    if any(not _DNS_LABEL_RE.fullmatch(label) for label in labels):
+        return False
+
+    # Reject malformed numeric IPv4 lookalikes such as "999.999.999.999" (RFC 3696).
+    return not (len(labels) > 1 and labels[-1].isdigit())
+
+
+def validate_gemini_model_id(raw_model: str) -> str:
+    """Validate a Gemini model identifier and strip an optional leading 'models/' prefix."""
+    cleaned = raw_model.strip()
+    if not cleaned:
+        msg = "Gemini LLM_MODEL cannot be empty."
+        raise ValueError(msg)
+    if _contains_control_chars(cleaned):
+        msg = "Gemini LLM_MODEL must not contain control characters."
+        raise ValueError(msg)
+
+    model_id = cleaned[len("models/") :] if cleaned.startswith("models/") else cleaned
+    if ".." in model_id or not _GEMINI_MODEL_ID_RE.fullmatch(model_id):
+        msg = (
+            "Invalid Gemini LLM_MODEL identifier: must contain only alphanumeric characters, "
+            "dots, underscores, or hyphens (with an optional single 'models/' prefix)."
+        )
+        raise ValueError(msg)
+    return model_id
+
 
 def validate_http_base_url(url: str) -> str:
-    """Validate that a base URL uses http:// or https:// and includes a hostname."""
+    """Validate that a base URL uses http:// or https://, a valid host, and no credentials."""
     cleaned = url.strip()
     if not cleaned:
         msg = "Base URL cannot be empty."
+        raise ValueError(msg)
+
+    if any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 or ch == "\\" for ch in cleaned):
+        msg = "Base URL must not contain whitespace, control characters, or backslashes."
         raise ValueError(msg)
 
     parsed = urlparse(cleaned)
@@ -41,12 +103,26 @@ def validate_http_base_url(url: str) -> str:
         )
         raise ValueError(msg)
 
-    if not parsed.netloc or not parsed.hostname:
-        msg = f"Invalid base URL '{cleaned}': hostname is required."
+    if "@" in parsed.netloc or parsed.username is not None or parsed.password is not None:
+        msg = "Base URL must not contain embedded user credentials."
         raise ValueError(msg)
 
-    if parsed.username is not None or parsed.password is not None:
-        msg = "Base URL must not contain embedded user credentials."
+    if parsed.query or parsed.fragment or parsed.params:
+        msg = "Base URL must not contain query parameters or URL fragments."
+        raise ValueError(msg)
+
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        msg = "Base URL contains an invalid port."
+        raise ValueError(msg) from exc
+
+    if port is not None and (port < 1 or port > 65535):
+        msg = "Base URL port must be between 1 and 65535."
+        raise ValueError(msg)
+
+    if not parsed.netloc or not parsed.hostname or not _is_valid_hostname(parsed.hostname):
+        msg = "Invalid base URL: a valid hostname or IP address is required."
         raise ValueError(msg)
 
     return cleaned.rstrip("/")
@@ -62,6 +138,7 @@ class TriageSettings(BaseSettings):
         env_file_encoding="utf-8",
         case_sensitive=False,
         extra="ignore",
+        hide_input_in_errors=True,
     )
 
     llm_provider: ProviderName = Field(
@@ -111,10 +188,20 @@ class TriageSettings(BaseSettings):
             return None
         if isinstance(value, str):
             stripped = value.strip()
-            return stripped if stripped else None
+            if not stripped:
+                return None
+            if _contains_control_chars(stripped):
+                msg = "LLM_API_KEY must not contain control characters."
+                raise ValueError(msg)
+            return stripped
         if isinstance(value, SecretStr):
             stripped = value.get_secret_value().strip()
-            return SecretStr(stripped) if stripped else None
+            if not stripped:
+                return None
+            if _contains_control_chars(stripped):
+                msg = "LLM_API_KEY must not contain control characters."
+                raise ValueError(msg)
+            return SecretStr(stripped)
         return value
 
     @field_validator("llm_model", mode="before")
@@ -123,7 +210,11 @@ class TriageSettings(BaseSettings):
         if value is None:
             return ""
         if isinstance(value, str):
-            return value.strip()
+            stripped = value.strip()
+            if _contains_control_chars(stripped):
+                msg = "LLM_MODEL must not contain control characters."
+                raise ValueError(msg)
+            return stripped
         return value
 
     @model_validator(mode="after")
@@ -146,6 +237,11 @@ class TriageSettings(BaseSettings):
         errors: list[str] = []
         if not self.llm_model:
             errors.append("LLM_MODEL is not configured (required at triage runtime).")
+        elif self.llm_provider == ProviderName.GEMINI:
+            try:
+                validate_gemini_model_id(self.llm_model)
+            except ValueError as exc:
+                errors.append(str(exc))
         if (
             self.llm_provider in {ProviderName.ANTHROPIC, ProviderName.GEMINI}
             and self.llm_api_key is None

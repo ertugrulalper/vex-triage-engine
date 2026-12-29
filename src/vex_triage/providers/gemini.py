@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 from typing import Any, ClassVar
+from urllib.parse import quote
 
-from vex_triage.config import ProviderName
+from vex_triage.config import ProviderName, TriageSettings, validate_gemini_model_id
 from vex_triage.providers.base import (
     BaseLLMProvider,
     LLMResponse,
@@ -19,13 +20,24 @@ class GeminiProvider(BaseLLMProvider):
     provider_name: ClassVar[ProviderName] = ProviderName.GEMINI
     requires_api_key: ClassVar[bool] = True
 
+    def __init__(self, settings: TriageSettings) -> None:
+        super().__init__(settings)
+        try:
+            self._validated_model_id = validate_gemini_model_id(settings.llm_model)
+        except ValueError as exc:
+            raise ProviderConfigError(str(exc)) from exc
+
     def _endpoint_url(self) -> str:
+        try:
+            model_id = validate_gemini_model_id(self.settings.llm_model)
+        except ValueError as exc:
+            raise ProviderConfigError(str(exc)) from exc
         if self.base_url.endswith(":generateContent"):
             return self.base_url
-        model_id = self.settings.llm_model.removeprefix("models/")
+        encoded_model = quote(model_id, safe="._-")
         if self.base_url.endswith("/v1beta"):
-            return f"{self.base_url}/models/{model_id}:generateContent"
-        return f"{self.base_url}/v1beta/models/{model_id}:generateContent"
+            return f"{self.base_url}/models/{encoded_model}:generateContent"
+        return f"{self.base_url}/v1beta/models/{encoded_model}:generateContent"
 
     def _build_headers(self) -> dict[str, str]:
         if self.settings.llm_api_key is None:
@@ -81,7 +93,7 @@ class GeminiProvider(BaseLLMProvider):
         if not isinstance(candidates, list) or not candidates:
             prompt_feedback = data.get("promptFeedback")
             if isinstance(prompt_feedback, dict) and prompt_feedback.get("blockReason"):
-                reason = prompt_feedback["blockReason"]
+                reason = self._scrub_secret(str(prompt_feedback["blockReason"]))[:64]
                 msg = f"Gemini blocked the request (blockReason={reason})."
                 raise ProviderResponseError(msg)
             msg = "Gemini response is missing a non-empty 'candidates' array."
@@ -94,7 +106,9 @@ class GeminiProvider(BaseLLMProvider):
 
         content_obj = first_candidate.get("content")
         if not isinstance(content_obj, dict):
-            finish_reason = first_candidate.get("finishReason", "UNKNOWN")
+            finish_reason = self._scrub_secret(str(first_candidate.get("finishReason", "UNKNOWN")))[
+                :64
+            ]
             msg = f"Gemini candidate is missing 'content' (finishReason={finish_reason})."
             raise ProviderResponseError(msg)
 

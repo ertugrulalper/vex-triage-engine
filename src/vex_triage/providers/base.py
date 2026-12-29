@@ -99,7 +99,7 @@ def extract_json_object(raw_text: str) -> dict[str, Any]:
         parsed = json.loads(text)
     except json.JSONDecodeError as exc:
         msg = f"LLM output is not valid JSON: {exc.msg}"
-        raise ProviderResponseError(msg) from exc
+        raise ProviderResponseError(msg) from None
 
     if not isinstance(parsed, dict):
         msg = f"Expected a JSON object from LLM, got {type(parsed).__name__}."
@@ -123,6 +123,7 @@ class LLMResponse(BaseModel):
     )
     raw_response: dict[str, Any] = Field(
         default_factory=dict,
+        repr=False,
         description="Parsed raw JSON response envelope from the upstream API.",
     )
 
@@ -155,6 +156,24 @@ class BaseLLMProvider(ABC):
         self.base_url = validated_url
         self._client: httpx.AsyncClient | None = None
 
+    def __repr__(self) -> str:
+        return (
+            f"{type(self).__name__}("
+            f"provider={self.provider_name.value!r}, "
+            f"base_url={self.base_url!r}, "
+            f"model={self.settings.llm_model!r}, "
+            f"verify_tls={self.verify_tls!r})"
+        )
+
+    def _scrub_secret(self, text: str) -> str:
+        """Scrub configured LLM_API_KEY from any upstream text before surfacing in errors."""
+        if self.settings.llm_api_key is None:
+            return text
+        raw_secret = self.settings.llm_api_key.get_secret_value()
+        if raw_secret and raw_secret in text:
+            return text.replace(raw_secret, TriageSettings.REDACTED_MASK)
+        return text
+
     @property
     def verify_tls(self) -> bool:
         """Whether strict TLS certificate verification is enforced on outbound requests."""
@@ -166,10 +185,11 @@ class BaseLLMProvider(ABC):
         return self._client is not None and not self._client.is_closed
 
     def _build_client(self) -> httpx.AsyncClient:
-        """Construct an httpx.AsyncClient honoring configured TLS verification and timeout."""
+        """Construct an httpx.AsyncClient with TLS verification, timeout, and no redirects."""
         return httpx.AsyncClient(
             verify=self.settings.llm_verify_tls,
             timeout=httpx.Timeout(self.settings.llm_timeout_seconds),
+            follow_redirects=False,
         )
 
     async def __aenter__(self) -> Self:
@@ -225,20 +245,27 @@ class BaseLLMProvider(ABC):
     ) -> dict[str, Any]:
         try:
             response = await client.post(url, headers=headers, json=payload)
-        except httpx.TimeoutException as exc:
+        except httpx.TimeoutException:
             msg = (
                 f"Request to provider '{self.provider_name.value}' timed out after "
                 f"{self.settings.llm_timeout_seconds}s."
             )
-            raise ProviderResponseError(msg) from exc
+            raise ProviderResponseError(msg) from None
         except httpx.HTTPError as exc:
             msg = (
                 f"Transport error communicating with provider '{self.provider_name.value}': "
                 f"{type(exc).__name__}."
             )
-            raise ProviderResponseError(msg) from exc
+            raise ProviderResponseError(msg) from None
 
         status_code = response.status_code
+        if 300 <= status_code < 400:
+            msg = (
+                f"Provider '{self.provider_name.value}' returned redirect HTTP {status_code}; "
+                "automatic redirects are disabled."
+            )
+            raise ProviderResponseError(msg, status_code=status_code)
+
         if status_code in {401, 403}:
             msg = (
                 f"Authentication failed for provider '{self.provider_name.value}' "
@@ -251,15 +278,15 @@ class BaseLLMProvider(ABC):
             msg = f"Rate limit exceeded for provider '{self.provider_name.value}' (HTTP 429)."
             raise ProviderRateLimitError(msg, retry_after=retry_after, status_code=429)
 
-        if status_code >= 400:
+        if status_code < 200 or status_code >= 400:
             msg = f"Provider '{self.provider_name.value}' returned HTTP {status_code}."
             raise ProviderResponseError(msg, status_code=status_code)
 
         try:
             parsed = response.json()
-        except ValueError as exc:
+        except ValueError:
             msg = f"Provider '{self.provider_name.value}' returned a non-JSON response body."
-            raise ProviderResponseError(msg, status_code=status_code) from exc
+            raise ProviderResponseError(msg, status_code=status_code) from None
 
         if not isinstance(parsed, dict):
             msg = (

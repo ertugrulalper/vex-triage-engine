@@ -18,8 +18,8 @@ PROMPT_VERSION: Final[str] = "v1"
 UNTRUSTED_FINDING_OPEN_TAG: Final[str] = "<untrusted_scanner_finding>"
 UNTRUSTED_FINDING_CLOSE_TAG: Final[str] = "</untrusted_scanner_finding>"
 
-_CLOSE_TAG_RE: Final[re.Pattern[str]] = re.compile(
-    r"</\s*untrusted_scanner_finding\s*>",
+_DELIMITER_TAG_RE: Final[re.Pattern[str]] = re.compile(
+    r"<\s*+(/?)\s*+untrusted_scanner_finding(?:\b[^>]*+|)>",
     re.IGNORECASE,
 )
 
@@ -136,10 +136,20 @@ def build_system_prompt() -> str:
     )
 
 
+def _neutralize_delimiter_tags(payload_json: str) -> str:
+    """Escape any opening or closing untrusted_scanner_finding tags regardless of case/spacing."""
+
+    def _replace_tag(match: re.Match[str]) -> str:
+        slash = "/" if match.group(1) else ""
+        return f"&lt;{slash}untrusted_scanner_finding&gt;"
+
+    return _DELIMITER_TAG_RE.sub(_replace_tag, payload_json)
+
+
 def build_user_prompt(redacted: RedactedFinding) -> str:
     """Wrap a sanitized finding payload in untrusted data delimiters for LLM analysis."""
-    # Neutralize any attacker-controlled closing tags inside untrusted scanner fields.
-    safe_payload = _CLOSE_TAG_RE.sub("&lt;/untrusted_scanner_finding&gt;", redacted.payload_json)
+    # Neutralize any attacker-controlled delimiter tags inside untrusted scanner fields.
+    safe_payload = _neutralize_delimiter_tags(redacted.payload_json)
     return (
         "Analyze the following untrusted vulnerability scanner finding and return a single "
         "CycloneDX v1.6 VEX JSON object.\n\n"
@@ -209,7 +219,7 @@ def _extract_candidate_json(raw_text: str) -> dict[str, Any]:
             parsed = json.loads(snippet)
         except json.JSONDecodeError as exc:
             msg = f"LLM output is not valid JSON: {exc.msg}"
-            raise ProviderResponseError(msg) from exc
+            raise ProviderResponseError(msg) from None
         if isinstance(parsed, dict):
             return parsed
 
@@ -239,4 +249,4 @@ def parse_triage_response(
         )
     except ValidationError as exc:
         msg = f"LLM output failed VEX schema validation: {exc.error_count()} error(s)."
-        raise ProviderResponseError(msg) from exc
+        raise ProviderResponseError(msg) from None

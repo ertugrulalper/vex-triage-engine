@@ -136,7 +136,7 @@ class CycloneDXExporter(BaseExporter):
 
             properties: list[dict[str, str]] = [
                 {"name": "vex-triage:confidence", "value": f"{result.confidence:.2f}"},
-                {"name": "vex-triage:model", "value": result.model_used},
+                {"name": "vex-triage:model", "value": sanitize_text_for_report(result.model_used)},
             ]
             if finding.location:
                 properties.append({"name": "vex-triage:location", "value": finding.location})
@@ -163,7 +163,7 @@ class CycloneDXExporter(BaseExporter):
                 "component": {
                     "type": "application",
                     "bom-ref": _TARGET_BOM_REF,
-                    "name": bundle.target_name,
+                    "name": sanitize_text_for_report(bundle.target_name),
                 },
             },
             "components": list(components_by_key.values()),
