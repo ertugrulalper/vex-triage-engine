@@ -1,0 +1,75 @@
+{
+  "descriptor": {
+    "name": "grype",
+    "version": "0.82.0"
+  },
+  "matches": [
+    {
+      "vulnerability": {
+        "id": "GHSA-demo-1234-5678",
+        "dataSource": "https://github.com/advisories/GHSA-demo-1234-5678",
+        "namespace": "github:language:python",
+        "severity": "High",
+        "description": "Improper certificate validation in synthetic-tls client library.",
+        "fix": {
+          "versions": [
+            "2.4.1"
+          ],
+          "state": "fixed"
+        },
+        "urls": [
+          "https://advisory.example.test/GHSA-demo-1234-5678"
+        ]
+      },
+      "relatedVulnerabilities": [
+        {
+          "id": "CVE-2026-30001",
+          "dataSource": "https://nvd.example.test/vuln/detail/CVE-2026-30001",
+          "severity": "High",
+          "description": "NVD description for synthetic-tls validation flaw."
+        }
+      ],
+      "artifact": {
+        "name": "synthetic-tls",
+        "version": "2.4.0",
+        "type": "python",
+        "language": "python",
+        "purl": "pkg:pypi/synthetic-tls@2.4.0",
+        "locations": [
+          {
+            "path": "/app/.venv/lib/python3.11/site-packages/synthetic_tls-2.4.0.dist-info/METADATA"
+          }
+        ]
+      }
+    },
+    {
+      "vulnerability": {
+        "id": "CVE-2026-30002",
+        "severity": "Low",
+        "description": null,
+        "fix": {
+          "versions": [],
+          "state": "not-fixed"
+        }
+      },
+      "relatedVulnerabilities": [
+        {
+          "id": "CVE-2026-30002",
+          "severity": "Low",
+          "description": "Fallback description from related vulnerability record."
+        }
+      ],
+      "artifact": {
+        "name": "synthetic-zlib",
+        "version": "1.0.1",
+        "type": "apk",
+        "purl": "pkg:apk/alpine/synthetic-zlib@1.0.1",
+        "locations": [
+          {
+            "path": "/lib/apk/db/installed"
+          }
+        ]
+      }
+    }
+  ]
+}

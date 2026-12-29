@@ -1,0 +1,17 @@
+[
+  {
+    "LookupId": "INV-SSRF-002",
+    "Name": "Server-Side Request Forgery (SSRF)",
+    "VulnerabilityType": "Ssrf",
+    "Severity": "High",
+    "Certainty": 90,
+    "Url": "https://portal.example.test/webhooks/preview",
+    "Summary": "Application fetches arbitrary internal URLs supplied in callbackUrl.",
+    "Classification": {
+      "Cwe": "CWE-918"
+    },
+    "HttpRequest": "POST /webhooks/preview HTTP/1.1\r\nHost: portal.example.test\r\n\r\n{\"callbackUrl\":\"http://127.0.0.1:8080/health\"}",
+    "HttpResponse": "HTTP/1.1 200 OK\r\n\r\n{\"status\":\"ok\"}",
+    "ProofOfConcept": "Synthetic internal health check returned in webhook preview response."
+  }
+]

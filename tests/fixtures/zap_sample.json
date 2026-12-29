@@ -1,0 +1,66 @@
+{
+  "@programName": "ZAP",
+  "@version": "2.15.0",
+  "@generated": "Thu, 15 Jan 2026 10:15:00",
+  "site": [
+    {
+      "@name": "https://app.example.test",
+      "@host": "app.example.test",
+      "@port": "443",
+      "@ssl": "true",
+      "alerts": [
+        {
+          "pluginid": "40012",
+          "alertRef": "40012",
+          "alert": "Cross Site Scripting (Reflected)",
+          "name": "Cross Site Scripting (Reflected)",
+          "riskcode": "3",
+          "confidence": "2",
+          "riskdesc": "High (Medium)",
+          "desc": "Reflected Cross-site Scripting occurs when user input is echoed without encoding.",
+          "cweid": "79",
+          "wascid": "8",
+          "solution": "Encode all untrusted output contextually before rendering HTML.",
+          "reference": "https://owasp.example.test/xss",
+          "instances": [
+            {
+              "uri": "https://app.example.test/search?q=test",
+              "method": "GET",
+              "param": "q",
+              "attack": "<script>void(0)</script>",
+              "evidence": "<script>void(0)</script>"
+            },
+            {
+              "uri": "https://app.example.test/items?filter=abc",
+              "method": "GET",
+              "param": "filter",
+              "attack": "\"><svg onload=void(0)>",
+              "evidence": "\"><svg onload=void(0)>"
+            }
+          ]
+        },
+        {
+          "pluginid": "10038",
+          "alertRef": "10038-1",
+          "name": "Content Security Policy (CSP) Header Not Set",
+          "riskcode": "2",
+          "confidence": "3",
+          "riskdesc": "Medium (High)",
+          "desc": "Content Security Policy header is missing from HTTP responses.",
+          "cweid": "-1",
+          "wascid": "15",
+          "solution": "Configure a strict Content-Security-Policy response header.",
+          "instances": [
+            {
+              "uri": "https://app.example.test/",
+              "method": "GET",
+              "param": "",
+              "attack": "",
+              "evidence": ""
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

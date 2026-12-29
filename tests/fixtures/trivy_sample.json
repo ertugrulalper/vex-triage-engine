@@ -1,0 +1,88 @@
+{
+  "SchemaVersion": 2,
+  "CreatedAt": "2026-01-15T10:00:00Z",
+  "ArtifactName": "registry.example.test/demo-app:1.0.0",
+  "ArtifactType": "container_image",
+  "Results": [
+    {
+      "Target": "alpine:3.19 (alpine 3.19.1)",
+      "Class": "os-pkgs",
+      "Type": "alpine",
+      "Vulnerabilities": null
+    },
+    {
+      "Target": "app/requirements.txt",
+      "Class": "lang-pkgs",
+      "Type": "pip",
+      "Vulnerabilities": [
+        {
+          "VulnerabilityID": "CVE-2026-10001",
+          "PkgName": "synthetic-http",
+          "InstalledVersion": "1.2.3",
+          "FixedVersion": "1.2.4",
+          "Status": "fixed",
+          "PkgIdentifier": {
+            "PURL": "pkg:pypi/synthetic-http@1.2.3"
+          },
+          "Title": "synthetic-http: HTTP request smuggling via malformed header",
+          "Description": "Improper header validation allows request smuggling across reverse proxies.",
+          "Severity": "CRITICAL",
+          "CweIDs": [
+            "CWE-444",
+            "CWE-20"
+          ],
+          "PrimaryURL": "https://avd.example.test/nvd/cve-2026-10001",
+          "DataSource": {
+            "ID": "ghsa",
+            "Name": "GitHub Security Advisory pip"
+          }
+        },
+        {
+          "VulnerabilityID": "CVE-2026-10002",
+          "PkgName": "synthetic-yaml",
+          "InstalledVersion": "0.9.0",
+          "Status": "affected",
+          "PkgIdentifier": {
+            "PURL": "pkg:pypi/synthetic-yaml@0.9.0"
+          },
+          "Title": null,
+          "Description": "Uncontrolled recursion when parsing deeply nested aliases.",
+          "Severity": "MEDIUM",
+          "CweIDs": []
+        }
+      ]
+    },
+    {
+      "Target": "Dockerfile",
+      "Class": "config",
+      "Type": "dockerfile",
+      "Misconfigurations": [
+        {
+          "Type": "Dockerfile Security Check",
+          "ID": "DS002",
+          "AVDID": "AVD-DS-0002",
+          "Title": "Image user should not be 'root'",
+          "Description": "Running containers with 'root' user can lead to container breakout.",
+          "Message": "Specify at least 1 USER command in Dockerfile with non-root user.",
+          "Resolution": "Add 'USER nonroot' to your Dockerfile.",
+          "Severity": "HIGH",
+          "PrimaryURL": "https://avd.example.test/misconfig/ds002",
+          "Status": "FAIL",
+          "CauseMetadata": {
+            "Provider": "Dockerfile",
+            "Service": "general",
+            "StartLine": 14,
+            "Resource": "Dockerfile"
+          }
+        },
+        {
+          "Type": "Dockerfile Security Check",
+          "ID": "DS001",
+          "Title": "Passing check should be ignored",
+          "Severity": "LOW",
+          "Status": "PASS"
+        }
+      ]
+    }
+  ]
+}

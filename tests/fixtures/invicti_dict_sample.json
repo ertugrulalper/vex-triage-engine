@@ -1,0 +1,33 @@
+{
+  "Generated": "2026-01-15T11:00:00Z",
+  "Target": {
+    "ScanId": "00000000-0000-0000-0000-000000000001",
+    "Url": "https://portal.example.test"
+  },
+  "Vulnerabilities": [
+    {
+      "LookupId": "INV-SQLI-001",
+      "Name": "SQL Injection",
+      "VulnerabilityType": "SqlInjection",
+      "Severity": "Critical",
+      "Certainty": 100,
+      "State": "Present",
+      "Url": "https://portal.example.test/api/v1/reports?id=42",
+      "Description": "Boolean-based SQL injection confirmed on the id query parameter.",
+      "Classification": {
+        "Cwe": "89",
+        "Owasp": "A03:2021"
+      },
+      "HttpRequest": {
+        "Method": "GET",
+        "Uri": "https://portal.example.test/api/v1/reports?id=42%27%20OR%201=1--",
+        "Content": "GET /api/v1/reports?id=42%27%20OR%201=1-- HTTP/1.1\r\nHost: portal.example.test"
+      },
+      "HttpResponse": {
+        "StatusCode": 200,
+        "Content": "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n{\"rows\": 12}"
+      },
+      "ProofOfConcept": "Database version banner extracted via synthetic test payload."
+    }
+  ]
+}
